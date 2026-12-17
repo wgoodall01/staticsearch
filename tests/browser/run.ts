@@ -52,7 +52,7 @@ try {
   }
   await page.goto(`${server.url}/`);
   const handle = await page.waitForFunction(
-    () => (window as unknown as { __results?: unknown }).__results,
+    () => (window as unknown as { staticsearchResults?: unknown }).staticsearchResults,
     null,
     {
       timeout: Number(process.env["TEST_TIMEOUT_MS"] ?? 120_000),

@@ -59,7 +59,9 @@ export async function openInputs(
     try {
       metadata = await parquetMetadataAsync(file);
     } catch (e) {
-      throw new Error(`${p}: not a readable Parquet file (${e instanceof Error ? e.message : String(e)})`);
+      throw new Error(`${p}: not a readable Parquet file (${e instanceof Error ? e.message : String(e)})`, {
+        cause: e,
+      });
     }
     const cols = parquetSchema(metadata).children.map((c) => ({
       name: c.element.name,

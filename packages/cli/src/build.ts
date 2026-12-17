@@ -315,13 +315,25 @@ function writePostings(
 function writeFileSyncAll(file: string, bytes: Uint8Array): void {
   const fd = openSync(file, "w");
   try {
-    for (let o = 0; o < bytes.length; ) o += writeSync(fd, bytes, o);
+    for (let o = 0; o < bytes.length;) o += writeSync(fd, bytes, o);
   } finally {
     closeSync(fd);
   }
 }
 
 // ------------------------------------------------------------------ docs
+
+/** JSON object of `cols`, taking values from `row` starting at index `from`. */
+function packJson(cols: readonly string[], row: readonly unknown[], from: number): string {
+  const o: Record<string, unknown> = {};
+  for (let i = 0; i < cols.length; i++) o[cols[i]!] = toJsonValue(row[from + i]);
+  return JSON.stringify(o);
+}
+
+/** A docs.parquet string column: plain-encoded (no dictionary page to fetch), no statistics. */
+function docsColumn(name: string, data: string[]) {
+  return { name, data, type: "STRING", nullable: false, encoding: "PLAIN", statistics: false } as const;
+}
 
 async function writeDocs(
   files: Awaited<ReturnType<typeof openInputs>>["files"],
@@ -348,7 +360,7 @@ async function writeDocs(
     let used = 0;
     let written = 0;
     const flush = () => {
-      for (let o = 0; o < used; ) o += writeSync(fd, buf, o, used - o);
+      for (let o = 0; o < used;) o += writeSync(fd, buf, o, used - o);
       written += used;
       used = 0;
     };
@@ -362,19 +374,14 @@ async function writeDocs(
       used += w;
       return w;
     };
-    const json = (cols: readonly string[], row: unknown[], from: number) => {
-      const o: Record<string, unknown> = {};
-      for (let i = 0; i < cols.length; i++) o[cols[i]!] = toJsonValue(row[from + i]);
-      return JSON.stringify(o);
-    };
     let src = 0;
     try {
       for (const f of files) {
         for await (const { rows } of readRowGroups(f, packed)) {
           for (const row of rows) {
             at[src] = written + used;
-            if (eagerCols.length) eagerLen[src] = put(json(eagerCols, row, 0));
-            if (lazyCols.length) lazyLen[src] = put(json(lazyCols, row, eagerCols.length));
+            if (eagerCols.length) eagerLen[src] = put(packJson(eagerCols, row, 0));
+            if (lazyCols.length) lazyLen[src] = put(packJson(lazyCols, row, eagerCols.length));
             src++;
           }
         }
@@ -390,36 +397,34 @@ async function writeDocs(
   const read = (pos: number, len: number) => {
     if (!len) return "{}";
     const b = new Uint8Array(len);
-    for (let o = 0; o < len; ) {
+    for (let o = 0; o < len;) {
       const r = readSync(spill!, b, o, len - o, pos + o);
       if (!r) throw new Error("scratch file truncated");
       o += r;
     }
     return dec.decode(b);
   };
-  const columnSpec = (name: string, data: string[]) =>
-    ({ name, data, type: "STRING", nullable: false, encoding: "PLAIN", statistics: false }) as const;
   const writer = fileWriter(opts.out);
   let pw: ParquetWriter | null = null;
   try {
     for (let g = 0; g < order.length; g += opts.rowGroupSize) {
       const ids = order.subarray(g, Math.min(order.length, g + opts.rowGroupSize));
       const columnData = [
-        columnSpec(
+        docsColumn(
           DOCS_COLUMNS.text,
           Array.from(ids, (s) => texts[s]!),
         ),
       ];
       if (eagerCols.length)
         columnData.push(
-          columnSpec(
+          docsColumn(
             DOCS_COLUMNS.eager,
             Array.from(ids, (s) => read(at[s]!, eagerLen[s]!)),
           ),
         );
       if (lazyCols.length) {
         columnData.push(
-          columnSpec(
+          docsColumn(
             DOCS_COLUMNS.lazy,
             Array.from(ids, (s) => read(at[s]! + eagerLen[s]!, lazyLen[s]!)),
           ),

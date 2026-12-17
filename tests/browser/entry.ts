@@ -1,5 +1,5 @@
 // The shared cases in a browser page. The runner (run.ts) serves this bundle
-// with the built @staticsearch/web via an import map, and reads window.__results.
+// with the built @staticsearch/web via an import map, and reads window.staticsearchResults.
 
 import type { GetChunk } from "@staticsearch/web";
 import { cases, type Env } from "../cases.ts";
@@ -35,4 +35,4 @@ for (const c of cases) {
     results.push({ name: c.name, ok: false, ms: performance.now() - t0, error });
   }
 }
-(window as unknown as { __results: Outcome[] }).__results = results;
+(window as unknown as { staticsearchResults: Outcome[] }).staticsearchResults = results;

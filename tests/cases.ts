@@ -52,6 +52,16 @@ async function rejects(p: Promise<unknown>, test: (e: Error) => boolean, msg: st
   throw new Error(`${msg}: expected a rejection`);
 }
 
+function throws(f: () => unknown, kind: ErrorConstructor, msg: string): void {
+  try {
+    f();
+  } catch (e) {
+    ok(e instanceof kind, `${msg}: wrong error ${String(e)}`);
+    return;
+  }
+  throw new Error(`${msg}: expected a throw`);
+}
+
 const isAbort = (e: Error) => e.name === "AbortError";
 
 // ------------------------------------------------------------------ data
@@ -415,15 +425,6 @@ export const cases: Case[] = [
     name: "argument validation",
     async run(env) {
       const index = new Index({ baseUrl: env.indexUrl });
-      const throws = (f: () => unknown, kind: ErrorConstructor, msg: string) => {
-        try {
-          f();
-        } catch (e) {
-          ok(e instanceof kind, `${msg}: wrong error ${String(e)}`);
-          return;
-        }
-        throw new Error(`${msg}: expected a throw`);
-      };
       throws(() => index.query({ query: "red", limit: -1 }), RangeError, "negative limit");
       throws(() => index.query({ query: "red", limit: 1.5 }), RangeError, "fractional limit");
       throws(() => new Index({} as never), TypeError, "no baseUrl or getChunk");
@@ -438,8 +439,9 @@ export const cases: Case[] = [
       await (async () => {
         const index = new Index({ baseUrl: env.indexUrl });
         await index.query({ query: "red" }).complete;
+        // Checked while `index` is still referenced: after this scope it may be collected at any time.
+        ok(workerStats().open === before.open + 1, "the index is open in the worker");
       })();
-      ok(workerStats().open === before.open + 1, "the index is open in the worker");
       // Other tests' indexes are cleared (not open), so `open` counts only this one.
       for (let i = 0; i < 50 && workerStats().open > before.open; i++) {
         await env.gc();
