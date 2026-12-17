@@ -447,7 +447,8 @@ bun run lint && bun run typecheck
 ```
 
 The tests check every query's results against a brute-force search of the
-fixture. CI runs them on every pull request (`.github/workflows/ci.yml`), and
+fixture, and the CLI's error handling and codecs (`tests/cli-cases.ts`, Bun and
+Node only). CI runs them on every pull request (`.github/workflows/ci.yml`), and
 builds and packs both packages on every commit to `main` (`build.yml`).
 `bun run test:web` uses Playwright's Chromium (`bunx playwright install chromium`);
 set `PW_CHANNEL=chrome` to use an installed Chrome instead.
