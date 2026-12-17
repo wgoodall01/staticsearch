@@ -28,7 +28,6 @@
       "devDependencies": {
         "hyparquet": "1.35.2",
         "hyparquet-compressors": "1.1.5",
-        "hyparquet-writer": "0.18.10",
         "tinyglobby": "0.2.17",
       },
     },
@@ -37,7 +36,6 @@
       "version": "0.1.0",
       "dependencies": {
         "fzstd": "0.1.1",
-        "hyparquet": "1.35.2",
       },
     },
   },

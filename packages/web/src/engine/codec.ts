@@ -2,12 +2,7 @@
 
 import { decompress as zstd } from "fzstd";
 
-/** Decompress one zstd frame (a posting list or a granule). */
+/** Decompress one zstd frame (a posting list, a granule, or the postings directory). */
 export function decompress(bytes: Uint8Array): Uint8Array {
   return zstd(bytes);
 }
-
-/** Decompressors for hyparquet (the postings directory): ZSTD via fzstd. */
-export const parquetCompressors = {
-  ZSTD: (input: Uint8Array, outputLength: number) => zstd(input, new Uint8Array(outputLength)),
-};

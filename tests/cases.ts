@@ -2,6 +2,7 @@
 // supplies an Env and registers these with its own test framework.
 
 import { fetchChunks, type GetChunk, Index, type Result, workerStats } from "@staticsearch/web";
+import { decodeDirectory, encodeDirectory } from "@staticsearch/web/format";
 import { FILES, generate, RECORDS, STORED_COLUMNS, VARIANTS } from "./fixture.ts";
 import { expectedRow, Reference } from "./reference.ts";
 
@@ -162,11 +163,40 @@ function flagValue(args: readonly string[], flag: string, otherwise: number): nu
 
 export const cases: Case[] = [
   {
+    name: "postings directory round-trips",
+    async run() {
+      // Sorted by UTF-16 code units, with multi-byte UTF-8, shared prefixes of every length, and
+      // 😀/😁 sharing a high surrogate (the shared prefix must not split the pair).
+      const tris = [
+        " ab",
+        " ac",
+        "abc",
+        "abd",
+        "b c",
+        "caf",
+        "café",
+        "x€y",
+        "x€z",
+        "😀ab",
+        "😀ac",
+        "😁ab",
+      ].sort();
+      const sizes = [1, 0, 127, 128, 300, 2 ** 31, 2 ** 32 + 5, 16_384, 1, 2, 3, 4];
+      const { trigrams, offsets } = decodeDirectory(encodeDirectory(tris, sizes));
+      eq(trigrams, tris, "trigrams");
+      const want = [0];
+      for (const n of sizes) want.push(want.at(-1)! + n);
+      eq([...offsets], want, "offsets (past 4 GB too)");
+      eq(decodeDirectory(encodeDirectory([], [])), { trigrams: [], offsets: new Float64Array(1) }, "empty");
+      throws(() => decodeDirectory(encodeDirectory(tris, sizes).subarray(0, 20)), Error, "truncated");
+    },
+  },
+  {
     name: "info() describes the index",
     async run(env) {
       const index = new Index({ baseUrl: env.indexUrl });
       const m = await index.info();
-      eq(m.format, "staticsearch/2", "format");
+      eq(m.format, "staticsearch/3", "format");
       eq(m.docs, reference.docs.length, "document count (rows with empty text are skipped)");
       eq(m.build.skippedRows, RECORDS - reference.docs.length, "skipped rows");
       eq(m.build.inputs, FILES, "input files");
@@ -245,7 +275,7 @@ export const cases: Case[] = [
       const files = new Set(calls.map((c) => c.subpath));
       for (const f of [
         "index.json",
-        "postings.idx.parquet",
+        "postings.dir",
         "postings.bin",
         "postings.sketch.bin",
         "docs.idx",

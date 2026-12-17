@@ -62,8 +62,8 @@ What that costs (measured locally, `bun examples/serve.ts`):
 | Source data | 327 MB as CSV; 141 MB as Parquet (Snappy) |
 | Index | 199 MB: `docs.bin` 159 MB, `postings.bin` 39 MB, the rest 1.1 MB |
 | Build | 39 s, 1.4 GB peak memory (Node 26, Apple M2 Max) |
-| Opening the index | 43 KB in 2 requests |
-| Typing `salvation army` (prefetch per keystroke, opening included) | 124 KB in 34 requests |
+| Opening the index | 39 KB in 2 requests |
+| Typing `salvation army` (prefetch per keystroke, opening included) | 121 KB in 34 requests |
 | Pressing Enter: 20 results with every column | 66 KB in 28 requests |
 
 Other queries, after typing them: `red cross` 136 KB, `habitat for humanity`
@@ -88,7 +88,7 @@ and roll back.
                        ┌─────────────┘          │ postMessage
                        ▼                        ▼
              index.json             ◄──┐    worker: plan → fetch → intersect
-             postings.idx.parquet   ◄──┤            → rank → read rows
+             postings.dir           ◄──┤            → rank → read rows
              postings.sketch.bin    ◄──┼── HTTP Range requests
              postings.bin           ◄──┤    (or your getChunk)
              docs.idx, docs.bin     ◄──┘
@@ -100,12 +100,14 @@ is a substring of its normalized text. Terms of 3+ characters use the index;
 shorter ones only filter.
 
 **Files.** An index owns a URL prefix. Everything compressed is a zstd frame
-(decoded by [fzstd](https://github.com/101arrowz/fzstd), 3.4 KB gzipped).
+(decoded by [fzstd](https://github.com/101arrowz/fzstd), 3.4 KB gzipped, which
+is a third of the search worker: 11 KB minified and gzipped, with no other
+dependencies).
 
 | File | Contents | Read |
 |---|---|---|
 | `index.json` | Counts, file sizes, granule size, column layout, sketch parameters, build info. | Whole, at startup |
-| `postings.idx.parquet` | `(trigram, byte_offset)` for every trigram, delta-encoded, zstd. | Whole, at startup |
+| `postings.dir` | Every trigram (front-coded) and its posting list's size, as varint columns in one zstd frame. | Whole, at startup |
 | `postings.bin` | One posting list per trigram: sorted docids as delta varints, one zstd frame each. | One range per list |
 | `postings.sketch.bin` | A bottom-8 sketch (smallest `fmix32(docid)` hashes) per list, fixed stride. | One sketch per list |
 | `docs.bin` | The documents in granules of 32 consecutive docids, each one zstd frame of a JSON array of rows (every column, by its input name). | One granule per result or candidate |
@@ -356,7 +358,7 @@ The index's `index.json`: document count, columns, file sizes, build info.
 
 ```ts
 interface IndexManifest {
-  format: "staticsearch/2";
+  format: "staticsearch/3";
   docs: number;
   trigrams: number;
   postings: number;
@@ -448,8 +450,11 @@ file order, then row order.
 Exit status: `0` on success, `1` if the build failed, `2` for invalid usage.
 
 ```sh
-# every column but SORT_NAME; CITY and STATE come with the first results
-staticsearch "data/eo*.parquet" -o public/orgs -t NAME -e CITY,STATE -x SORT_NAME
+# every column but SORT_NAME
+staticsearch "data/eo*.parquet" -o public/orgs -t NAME -x SORT_NAME
+
+# only EIN, CITY and STATE besides NAME, in that order
+staticsearch "data/eo*.parquet" -o public/orgs -t NAME -c EIN,CITY,STATE
 ```
 
 **Values.** Columns other than the text column are stored as JSON, so results
