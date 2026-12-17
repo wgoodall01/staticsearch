@@ -11,8 +11,9 @@ import { startServer, type TestServer } from "./server.ts";
 const root = path.dirname(fileURLToPath(import.meta.url));
 export const INDEX_DIR = path.join(root, ".fixture", "index");
 
-export const fsGetChunk: GetChunk = async ({ subpath, range }) => {
-  const fh = await open(path.join(INDEX_DIR, subpath), "r");
+/** A getChunk over local files: the fixture index, or another directory. */
+export const fsGetChunk = async ({ subpath, range }: Parameters<GetChunk>[0], dir = INDEX_DIR) => {
+  const fh = await open(path.join(dir, subpath), "r");
   try {
     const lo = range.lo ?? 0;
     const hi = range.hi ?? (await fh.stat()).size;
