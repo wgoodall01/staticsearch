@@ -439,8 +439,9 @@ export const cases: Case[] = [
       await (async () => {
         const index = new Index({ baseUrl: env.indexUrl });
         await index.query({ query: "red" }).complete;
+        // Checked while `index` is still referenced: after this scope it may be collected at any time.
+        ok(workerStats().open === before.open + 1, "the index is open in the worker");
       })();
-      ok(workerStats().open === before.open + 1, "the index is open in the worker");
       // Other tests' indexes are cleared (not open), so `open` counts only this one.
       for (let i = 0; i < 50 && workerStats().open > before.open; i++) {
         await env.gc();
