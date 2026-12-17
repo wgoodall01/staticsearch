@@ -9,6 +9,7 @@
     "examples/*.html",
     "bench/.results",
     "bench/.indexes",
-    "bench/RESULTS.md"
+    "bench/RESULTS.md",
+    "bench/CHROME.md"
   ]
 }

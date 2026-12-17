@@ -216,7 +216,7 @@ L.push(
   "Build times are from builds run four or five at a time on a 12-core Apple M2 Max: compare them loosely.",
 );
 
-const STUDIES = ["sketches", "docs store", "granule size", "dictionary", "codecs", "zstd level"] as const;
+const STUDIES = ["sketches", "docs store", "granule size", "codecs", "zstd level"] as const;
 L.push("", "## By study, against the baseline", "");
 L.push(
   "Time is the model's estimate of the mean time to complete results on HTTP/2 (see *Modeled time*). " +

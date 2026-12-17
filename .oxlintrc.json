@@ -18,7 +18,8 @@
     "examples/*/",
     "bench/.results",
     "bench/.indexes",
-    "bench/RESULTS.md"
+    "bench/RESULTS.md",
+    "bench/CHROME.md"
   ],
   "rules": {
     "no-await-in-loop": "off",

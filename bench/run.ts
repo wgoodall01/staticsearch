@@ -17,7 +17,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { type ChunkRequest, Index } from "@staticsearch/web";
+import { type ChunkRequest, Index, workerStats } from "@staticsearch/web";
 import { QUERIES, type QueryGroup } from "./queries.ts";
 import { VARIANTS } from "./variants.ts";
 
@@ -84,8 +84,8 @@ interface Waiting {
 /** A getChunk over local files that answers in rounds, recording every request. */
 class Recorder {
   private readonly fds = new Map<string, number>();
-  private reqs: Req[] = [];
-  private queue: Waiting[] = [];
+  reqs: Req[] = [];
+  queue: Waiting[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
   /** Rounds answered so far. */
   round = 0;
@@ -180,6 +180,23 @@ class Recorder {
   }
 }
 
+/** A query should take well under a second here: fail loudly instead of hanging. */
+function watchdog<T>(p: Promise<T>, what: string, rec: Recorder, ms = 30_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const last = rec.reqs.slice(-5).map((r) => `${r.subpath}@${r.round}`);
+      const state = `${rec.reqs.length} requests, ${rec.queue.length} queued, round ${rec.round}, last ${last.join(" ")}`;
+      reject(
+        new Error(
+          `${what}: no answer after ${ms / 1000} s (${state}; worker ${JSON.stringify(workerStats())})`,
+        ),
+      );
+    }, ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
 const kb = (n: number) => `${(n / 1024).toFixed(0)} KB`;
 
 async function runVariant(name: string, client?: string): Promise<VariantRun> {
@@ -195,11 +212,11 @@ async function runVariant(name: string, client?: string): Promise<VariantRun> {
       opened ??= rec.since(start);
       const from = rec.mark();
       const rs = index.query({ query, limit: 20 });
-      const eagerResults = await rs.eager;
+      const eagerResults = await watchdog(rs.eager, `${name}: ${query}: eager`, rec);
       const eager = rec.since(from);
-      const results = await rs.complete;
+      const results = await watchdog(rs.complete, `${name}: ${query}: complete`, rec);
       const complete = rec.since(from);
-      const stats = await rs.stats;
+      const stats = await watchdog(rs.stats, `${name}: ${query}: stats`, rec);
       if (eagerResults.length !== results.length) throw new Error(`${name}: ${query}: eager/complete differ`);
       queries.push({
         query,

@@ -6,7 +6,7 @@ export const BASE_ARGS = ["--text", "NAME", "--eager", "CITY,STATE"];
 export interface Variant {
   name: string;
   /** Which comparison it belongs to. */
-  study: "baseline" | "sketches" | "docs store" | "granule size" | "dictionary" | "codecs" | "zstd level";
+  study: "baseline" | "sketches" | "docs store" | "granule size" | "codecs" | "zstd level";
   description: string;
   args: string[];
 }
@@ -47,61 +47,6 @@ export const VARIANTS: Variant[] = [
     study: "granule size",
     description: "granules of 32 whole rows, deflate-raw",
     args: ["--store", "granules", "--granule-size", "32"],
-  },
-
-  {
-    name: "granules-rows-128-dict",
-    study: "dictionary",
-    description: "granules of 128 rows, deflate-raw, 32 KB dictionary",
-    args: ["--store", "granules", "--dictionary-size", "32768"],
-  },
-  {
-    name: "granules-columns-128-dict",
-    study: "dictionary",
-    description: "granules of 128, columns apart, deflate-raw, 32 KB dictionary per store",
-    args: ["--store", "granules", "--granule-layout", "columns", "--dictionary-size", "32768"],
-  },
-  {
-    name: "granules-columns-32-dict",
-    study: "dictionary",
-    description: "granules of 32, columns apart, deflate-raw, 32 KB dictionary per store",
-    args: [
-      "--store",
-      "granules",
-      "--granule-layout",
-      "columns",
-      "--granule-size",
-      "32",
-      "--dictionary-size",
-      "32768",
-    ],
-  },
-  {
-    name: "zstd-granules-rows-128-dict",
-    study: "dictionary",
-    description: "granules of 128 rows, zstd 9, 32 KB dictionary",
-    args: ["--store", "granules", "--blob-codec", "zstd", "--dictionary-size", "32768"],
-  },
-  {
-    name: "zstd-granules-rows-128-dict-112k",
-    study: "dictionary",
-    description: "granules of 128 rows, zstd 9, 112 KB dictionary",
-    args: ["--store", "granules", "--blob-codec", "zstd", "--dictionary-size", "114688"],
-  },
-  {
-    name: "zstd-granules-columns-128-dict",
-    study: "dictionary",
-    description: "granules of 128, columns apart, zstd 9, 32 KB dictionary per store",
-    args: [
-      "--store",
-      "granules",
-      "--granule-layout",
-      "columns",
-      "--blob-codec",
-      "zstd",
-      "--dictionary-size",
-      "32768",
-    ],
   },
 
   {

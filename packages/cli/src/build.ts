@@ -15,7 +15,7 @@ import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { mkdir, mkdtemp, open, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createZstdCompress, deflateRawSync, constants as zc, zstdCompressSync } from "node:zlib";
+import { deflateRawSync, constants as zc, zstdCompressSync } from "node:zlib";
 import {
   BLOB_CODECS,
   type BlobCodec,
@@ -32,8 +32,6 @@ import {
   type IndexManifest,
   normalize,
   padded,
-  storedDeflate,
-  toBase64,
   toJsonValue,
   trigrams,
 } from "@staticsearch/web/format";
@@ -73,11 +71,6 @@ export interface BuildOptions {
   granuleSize?: number;
   /** Granule store: whole rows together, or text / eager / lazy in separate stores. */
   granuleLayout?: GranuleLayout;
-  /**
-   * Granule store: train a compression dictionary of this many bytes per store
-   * (0: none). At most 32768 with deflate-raw, whose window is 32 KB.
-   */
-  dictionarySize?: number;
   /** Compression for the Parquet files. */
   codec?: Codec;
   /** Compression for posting lists and granules. */
@@ -96,7 +89,6 @@ export const DEFAULTS = {
   pageSize: 16384,
   granuleSize: 128,
   granuleLayout: "rows" as GranuleLayout,
-  dictionarySize: 0,
   codec: "zstd" as Codec,
   blobCodec: "deflate-raw" as BlobCodec,
   zstdLevel: 9,
@@ -116,9 +108,6 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
   const rowGroupSize = positiveInt("rowGroupSize", options.rowGroupSize ?? DEFAULTS.rowGroupSize);
   const pageSize = positiveInt("pageSize", options.pageSize ?? DEFAULTS.pageSize);
   const granuleSize = positiveInt("granuleSize", options.granuleSize ?? DEFAULTS.granuleSize);
-  const dictionarySize = options.dictionarySize ?? DEFAULTS.dictionarySize;
-  if (!Number.isInteger(dictionarySize) || dictionarySize < 0)
-    throw new Error(`dictionarySize must be a non-negative integer (got ${dictionarySize})`);
   const sketchValues = options.sketchValues ?? DEFAULTS.sketchValues;
   if (!Number.isInteger(sketchValues) || sketchValues < 0 || sketchValues > 64)
     throw new Error(`sketchValues must be an integer from 0 to 64 (got ${sketchValues})`);
@@ -128,10 +117,6 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
   const codec = oneOf("codec", options.codec ?? DEFAULTS.codec, CODECS);
   const blobCodec = oneOf("blobCodec", options.blobCodec ?? DEFAULTS.blobCodec, BLOB_CODECS);
   const store = oneOf("store", options.store ?? DEFAULTS.store, STORE_FORMATS);
-  if (dictionarySize > 0 && (options.store ?? DEFAULTS.store) !== "granules")
-    throw new Error("a dictionary is only used by the granule store (store: granules)");
-  if (dictionarySize > 32768 && (options.blobCodec ?? DEFAULTS.blobCodec) === "deflate-raw")
-    throw new Error(`deflate-raw can use at most a 32768-byte dictionary (got ${dictionarySize})`);
   const granuleLayout = oneOf(
     "granuleLayout",
     options.granuleLayout ?? DEFAULTS.granuleLayout,
@@ -217,7 +202,6 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
           layout: granuleLayout,
           codec: blobCodec,
           zstdLevel,
-          dictionarySize,
         });
       }
     } finally {
@@ -578,7 +562,6 @@ async function writeGranules(
     layout: GranuleLayout;
     codec: BlobCodec;
     zstdLevel: number;
-    dictionarySize: number;
   },
 ): Promise<GranuleStoreLayout> {
   const textKey = JSON.stringify(layout.text);
@@ -606,17 +589,12 @@ async function writeGranules(
       return enc.encode(`[${Array.from(ids, json).join(",")}]`);
     };
     const data = name === "rows" ? "docs.bin" : `docs.${name}.bin`;
-    const dict =
-      opts.dictionarySize > 0
-        ? trainDictionary(sampleGranules(granules, opts.dictionarySize, granule), opts.dictionarySize)
-        : null;
-    const compressor = await granuleCompressor(opts.codec, opts.zstdLevel, dict);
     const offs: number[] = [0];
     const fd = openSync(tmp(data), "w");
     let offset = 0;
     try {
       for (let g = 0; g < granules; g++) {
-        const blob = await compressor.compress(granule(g));
+        const blob = await compressBlob(opts.codec, opts.zstdLevel, granule(g));
         for (let o = 0; o < blob.length;) o += writeSync(fd, blob, o);
         offset += blob.length;
         offs.push(offset);
@@ -624,11 +602,7 @@ async function writeGranules(
     } finally {
       closeSync(fd);
     }
-    stores.push({
-      name,
-      data,
-      ...(dict && { dictionary: { bytes: dict.length, prefix: toBase64(compressor.prefix!) } }),
-    });
+    stores.push({ name, data });
     offsets.push(offs);
   }
   const offsetBytes = offsets.some((o) => o[o.length - 1]! >= 2 ** 32) ? 8 : 4;
@@ -653,142 +627,6 @@ async function writeGranules(
   };
 }
 
-/** About 100× the dictionary's size of granules, spread over the whole store, for training. */
-function sampleGranules(
-  granules: number,
-  dictionarySize: number,
-  granule: (g: number) => Uint8Array,
-): Uint8Array[] {
-  const want = Math.min(100 * dictionarySize, 16 << 20);
-  const first = granule(0).length || 1;
-  const step = Math.max(1, Math.floor(granules / Math.max(1, Math.ceil(want / first))));
-  const out: Uint8Array[] = [];
-  let bytes = 0;
-  for (let g = 0; g < granules && bytes < want; g += step) {
-    const b = granule(g);
-    out.push(b);
-    bytes += b.length;
-  }
-  return out;
-}
-
-/**
- * Train a raw-content dictionary: a simplified COVER (Liu et al., the algorithm
- * behind `zstd --train`). Every 8-byte substring (d-mer) is scored by how many
- * samples contain it. The samples are cut into one epoch per 256-byte segment
- * the dictionary holds; from each epoch the segment with the highest total
- * score is taken, and its d-mers' scores are zeroed so later segments cover
- * other content. The best segments go last, nearest the data that uses them.
- */
-export function trainDictionary(samples: readonly Uint8Array[], size: number): Uint8Array {
-  const D = 8;
-  const K = 256;
-  const TABLE = 1 << 22;
-  const all = new Uint8Array(samples.reduce((n, s) => n + s.length, 0));
-  const sampleOf = new Uint32Array(all.length);
-  let o = 0;
-  samples.forEach((s, i) => {
-    all.set(s, o);
-    sampleOf.fill(i, o, o + s.length);
-    o += s.length;
-  });
-  if (all.length <= size) return all;
-  // Hash of the d-mer starting at each position (into a table of counts).
-  const n = all.length - D + 1;
-  const hash = new Uint32Array(n);
-  for (let i = 0; i < n; i++) {
-    let h = 0x811c9dc5;
-    for (let j = 0; j < D; j++) h = Math.imul(h ^ all[i + j]!, 0x01000193);
-    hash[i] = (h >>> 0) & (TABLE - 1);
-  }
-  // Document frequency: in how many samples each d-mer appears.
-  const freq = new Uint32Array(TABLE);
-  const seenIn = new Int32Array(TABLE).fill(-1);
-  for (let i = 0; i < n; i++) {
-    const h = hash[i]!;
-    if (seenIn[h] !== sampleOf[i]) {
-      seenIn[h] = sampleOf[i]!;
-      freq[h]!++;
-    }
-  }
-  const segments: { score: number; at: number }[] = [];
-  const epochs = Math.ceil(size / K);
-  const epochLen = Math.floor(n / epochs);
-  const W = K - D + 1; // d-mers per segment
-  if (epochLen < K) return all.subarray(all.length - size);
-  for (let e = 0; e < epochs; e++) {
-    const lo = e * epochLen;
-    const hi = Math.min(n, lo + epochLen) - W;
-    let score = 0;
-    for (let i = lo; i < lo + W; i++) score += freq[hash[i]!]!;
-    let best = { score, at: lo };
-    for (let i = lo + 1; i <= hi; i++) {
-      score += freq[hash[i + W - 1]!]! - freq[hash[i - 1]!]!;
-      if (score > best.score) best = { score, at: i };
-    }
-    if (best.score === 0) continue;
-    segments.push(best);
-    for (let i = best.at; i < best.at + W; i++) freq[hash[i]!] = 0;
-  }
-  segments.sort((a, b) => a.score - b.score);
-  const dict = new Uint8Array(segments.length * K);
-  segments.forEach((s, i) => dict.set(all.subarray(s.at, s.at + K), i * K));
-  return dict.subarray(Math.max(0, dict.length - size));
-}
-
-interface GranuleCompressor {
-  compress(granule: Uint8Array): Promise<Uint8Array>;
-  /** With a dictionary: the stream prefix every granule continues (see GranuleDictionary). */
-  prefix: Uint8Array | null;
-}
-
-/**
- * Compress granules, with or without a dictionary. With one, each granule is
- * compressed as the continuation of a stream that starts with the dictionary,
- * and only the continuation is stored. deflate-raw: a preset dictionary (zlib
- * `dictionary`), after stored blocks holding the dictionary. zstd: the
- * dictionary is compressed and flushed, then the granule; the flushed part is
- * the same every time (checked) and stored once.
- */
-async function granuleCompressor(
-  codec: BlobCodec,
-  level: number,
-  dict: Uint8Array | null,
-): Promise<GranuleCompressor> {
-  if (!dict) return { compress: async (g) => compressBlob(codec, level, g), prefix: null };
-  if (codec === "deflate-raw") {
-    return {
-      compress: async (g) => deflateRawSync(g, { level: 9, memLevel: 9, dictionary: dict }),
-      prefix: storedDeflate(dict),
-    };
-  }
-  const withPrefix = (g: Uint8Array) =>
-    new Promise<{ all: Uint8Array; prefix: number }>((resolve, reject) => {
-      const z = createZstdCompress({ params: { [zc.ZSTD_c_compressionLevel]: level } });
-      const out: Buffer[] = [];
-      let prefix = 0;
-      z.on("data", (c: Buffer) => out.push(c));
-      z.on("error", reject);
-      z.on("end", () => resolve({ all: Buffer.concat(out), prefix }));
-      z.write(dict);
-      z.flush(zc.ZSTD_e_flush, () => {
-        prefix = out.reduce((s, b) => s + b.length, 0);
-        z.end(g);
-      });
-    });
-  const first = await withPrefix(new Uint8Array(0));
-  const prefix = first.all.subarray(0, first.prefix);
-  return {
-    prefix,
-    compress: async (g) => {
-      const r = await withPrefix(g);
-      if (r.prefix !== prefix.length || Buffer.compare(r.all.subarray(0, r.prefix), prefix) !== 0) {
-        throw new Error("zstd dictionary prefix differs between granules");
-      }
-      return r.all.subarray(r.prefix);
-    },
-  };
-}
 /** Location of a Parquet file's footer: metadata + length + magic. */
 async function parquetFooter(file: string): Promise<{ offset: number; length: number }> {
   const fh = await open(file, "r");

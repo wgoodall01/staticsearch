@@ -110,23 +110,6 @@ export interface GranuleStore {
   name: GranuleStoreName;
   /** The granules, concatenated. */
   data: string;
-  /** A dictionary the granules were compressed with. */
-  dictionary?: GranuleDictionary;
-}
-
-/**
- * A compression dictionary, as the start of a `codec` stream whose content is
- * the dictionary and which ends at a flush. Every granule's bytes continue that
- * stream: decompress prefix + granule, then drop the first `bytes` bytes. This
- * needs no dictionary support from the decoder. For deflate-raw the prefix is
- * the dictionary itself in stored (uncompressed) blocks; for zstd it's the
- * encoder's output, since zstd blocks can depend on how earlier ones were coded.
- */
-export interface GranuleDictionary {
-  /** Dictionary length, uncompressed. */
-  bytes: number;
-  /** The stream prefix, base64. */
-  prefix: string;
 }
 
 export interface SketchParams {
@@ -339,34 +322,9 @@ export function toJsonValue(v: unknown): unknown {
   return v;
 }
 
-/** Deflate stored blocks holding `raw`: a deflate-raw stream prefix whose content is `raw`, not final. */
-export function storedDeflate(raw: Uint8Array): Uint8Array {
-  const blocks = Math.max(1, Math.ceil(raw.length / 0xffff));
-  const out = new Uint8Array(raw.length + 5 * blocks);
-  let o = 0;
-  for (let b = 0; b < blocks; b++) {
-    const chunk = raw.subarray(b * 0xffff, (b + 1) * 0xffff);
-    out[o++] = 0; // BFINAL = 0, BTYPE = 00 (stored), padded to the byte
-    out[o++] = chunk.length & 0xff;
-    out[o++] = chunk.length >> 8;
-    out[o++] = ~chunk.length & 0xff;
-    out[o++] = (~chunk.length >> 8) & 0xff;
-    out.set(chunk, o);
-    o += chunk.length;
-  }
-  return out;
-}
-
 /** Standard base64 of bytes (both platforms: no Buffer). */
 export function toBase64(bytes: Uint8Array): string {
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(s);
-}
-
-export function fromBase64(s: string): Uint8Array {
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
 }

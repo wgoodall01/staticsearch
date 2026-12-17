@@ -40,7 +40,6 @@ export const BUILD_ARGS = [
  */
 export const VARIANTS: Record<string, string[]> = {
   "granules-rows": ["--store", "granules", "--granule-size", "64"],
-  "granules-rows-dictionary": ["--store", "granules", "--granule-size", "64", "--dictionary-size", "4096"],
   "granules-columns-zstd": [
     "--store",
     "granules",
@@ -52,8 +51,6 @@ export const VARIANTS: Record<string, string[]> = {
     "zstd",
     "--zstd-level",
     "19",
-    "--dictionary-size",
-    "8192",
   ],
   "no-sketches": ["--sketch-values", "0"],
   "sketch-4-snappy-zstd": ["--sketch-values", "4", "--codec", "snappy", "--blob-codec", "zstd"],

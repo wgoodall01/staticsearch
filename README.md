@@ -64,11 +64,13 @@ What that costs (measured locally, `bun examples/serve.ts`):
 | Index | 194 MB: `docs.parquet` 155 MB, `postings.bin` 39 MB, the rest 0.8 MB |
 | Build | 53 s, 1.4 GB peak memory (Node 26, Apple M2 Max) |
 | Opening the index | 63 KB in 3 requests |
-| Typing `salvation army` (prefetch per keystroke, opening included) | 199 KB |
-| Pressing Enter: 20 results with every column | 222 KB, of which 126 KB before the names appear |
+| Typing `salvation army` (prefetch per keystroke, opening included) | 144 KB in 35 requests |
+| Pressing Enter: 20 results with every column | 226 KB in 65 requests, of which 198 KB before the names appear |
 
-Other queries, after typing them: `red cross` 348 KB, `habitat for humanity`
-229 KB, `st jude children` 156 KB, `zen` 231 KB.
+Other queries, after typing them: `red cross` 354 KB, `habitat for humanity`
+231 KB, `st jude children` 156 KB, `zen` 233 KB. On a slow mobile connection
+(Chrome's Slow 4G: 562 ms per round trip), a cold query takes 5–15 s; see
+[bench/](bench/).
 
 ## Design
 
@@ -105,9 +107,9 @@ shorter ones only filter.
 | `index.json` | Counts, file sizes, codecs, docs store layout, column layout, sketch parameters, build info. | Whole, at startup |
 | `postings.idx.parquet` | `(trigram, byte_offset)` for every trigram, delta-encoded. | Whole, at startup |
 | `postings.bin` | One posting list per trigram: sorted docids as delta varints, each list its own deflate-raw (or zstd) stream. | One range per list |
-| `postings.sketch.bin` | A bottom-8 sketch (smallest `fmix32(docid)` hashes) per list, fixed stride. Absent with `--sketch-values 0`. | 4 KB chunks |
+| `postings.sketch.bin` | A bottom-8 sketch (smallest `fmix32(docid)` hashes) per list, fixed stride. Absent with `--sketch-values 0`. | One sketch |
 | `docs.parquet` | The default docs store. One row per document, row number = docid: the text column, plus the other columns packed as JSON (`eager`, `lazy`). 16k-row row groups, 16 KB pages, offset index. | One page per row |
-| `docs.bin` + `docs.idx` | The other docs store (`--store granules`): granules of 128 consecutive docids, each a compressed JSON array of rows; `docs.idx` holds each granule's byte offset. With `--granule-layout columns`, `docs.text.*`, `docs.eager.*` and `docs.lazy.*` instead. | One granule per row; `.idx` in 1 KB chunks |
+| `docs.bin` + `docs.idx` | The other docs store (`--store granules`): granules of 128 consecutive docids, each a compressed JSON array of rows; `docs.idx` holds each granule's byte offset. With `--granule-layout columns`, `docs.text.bin`, `docs.eager.bin` and `docs.lazy.bin` instead, sharing one `docs.idx`. | One granule per row; `docs.idx` in 1 KB chunks |
 
 Trigrams come from `" " + normalize(text) + " "`, so word boundaries are trigrams
 too (`" cr"` means a word starts with "cr").
@@ -150,8 +152,12 @@ verifying anything, so by Enter the posting lists are in memory and the query
 pays mostly for docs pages.
 
 **Caching.** Every range ever fetched stays in the worker (until `clear()`), and
-a later read inside it costs nothing. Every read goes through one function,
-`getChunk`: by default `fetchChunks(baseUrl)` (`fetch` with `Range`), or yours.
+a later read inside it costs nothing. Reads of one file issued together are
+merged into one request when they're within 1 KB of each other. Every read goes
+through one function, `getChunk`: by default `fetchChunks(baseUrl)` (`fetch`
+with `Range`), or yours. Ranged fetches skip the browser's HTTP cache
+(`cache: "no-store"`): Chrome's cache runs one request per URL at a time, so a
+round of reads from one file would take a round trip each.
 
 **Limits.** The docs store dominates query cost: each result costs a text page,
 and with `docs.parquet` each row group touched costs an offset index (about a
@@ -232,8 +238,9 @@ function fetchChunks(baseUrl: string | URL, init?: RequestInit): GetChunk;
 
 The default `getChunk`: `fetch` each file under `baseUrl` (a directory URL),
 with a `Range` header for byte ranges. `init` goes to every `fetch` (headers,
-credentials, ...). The server must honor `Range`: one that ignores it would
-send whole files, so a non-206 reply is an error instead.
+credentials, ...); ranged requests default to `cache: "no-store"` (see
+*Caching*), which `init.cache` overrides. The server must honor `Range`: one
+that ignores it would send whole files, so a non-206 reply is an error instead.
 `new Index({ baseUrl })` is `new Index({ getChunk: fetchChunks(baseUrl) })`,
 except that the worker fetches directly instead of through the main thread.
 
@@ -371,8 +378,12 @@ interface IndexManifest {
         granuleSize: number;
         codec: "deflate-raw" | "zstd";
         layout: "rows" | "columns";
+        index: "docs.idx"; // row g: granule g's byte offset in each store, in `stores` order
         offsetBytes: 4 | 8;
-        stores: Partial<Record<"rows" | "text" | "eager" | "lazy", { data: string; index: string }>>;
+        stores: {
+          name: "rows" | "text" | "eager" | "lazy";
+          data: string; // e.g. "docs.text.bin"
+        }[];
       };
   sketch: { values: number; bytesPerValue: 4; stride: number; empty: number; hash: "murmur3-fmix32(docid)" };
   tokenizer: { normalize: string; pad: string };

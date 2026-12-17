@@ -4,7 +4,6 @@
 
 import {
   type ColumnLayout,
-  fromBase64,
   type GranuleStoreLayout,
   type GranuleStoreName,
   type ParquetStoreLayout,
@@ -114,7 +113,6 @@ class GranuleIndex {
 class Granules {
   private readonly granules = new Map<number, Promise<unknown[]>>();
   private readonly kind: string;
-  private readonly prefix: Uint8Array | null;
 
   constructor(
     private readonly layout: GranuleStoreLayout,
@@ -123,9 +121,7 @@ class Granules {
     private readonly position: number,
     private readonly data: RangeFile,
   ) {
-    const store = layout.stores[position]!;
-    this.kind = `docs:${store.name}`;
-    this.prefix = store.dictionary ? fromBase64(store.dictionary.prefix) : null;
+    this.kind = `docs:${layout.stores[position]!.name}`;
   }
 
   /** The decoded values of granule g: one per docid in it. */
@@ -133,18 +129,7 @@ class Granules {
     return memo(this.granules, g, async () => {
       const [lo, hi] = await this.index.span(g, this.position, ctx);
       const blob = await this.data.slice(lo, hi, ctx, this.kind);
-      let raw: Uint8Array;
-      if (this.prefix) {
-        // The granule continues a stream that starts with the dictionary.
-        const joined = new Uint8Array(this.prefix.length + blob.length);
-        joined.set(this.prefix);
-        joined.set(blob, this.prefix.length);
-        raw = (await decompress(this.layout.codec, joined)).subarray(
-          this.layout.stores[this.position]!.dictionary!.bytes,
-        );
-      } else {
-        raw = await decompress(this.layout.codec, blob);
-      }
+      const raw = await decompress(this.layout.codec, blob);
       const values = JSON.parse(new TextDecoder().decode(raw)) as unknown;
       if (!Array.isArray(values))
         throw new Error(`staticsearch: ${this.data.subpath} granule ${g} is not an array`);

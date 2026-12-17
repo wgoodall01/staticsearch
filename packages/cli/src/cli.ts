@@ -43,9 +43,6 @@ Document store:
       --granule-size <n>     granules: documents per granule (default ${DEFAULTS.granuleSize}).
       --granule-layout <l>   granules: rows (whole documents together) | columns
                              (text, eager, lazy apart) (default ${DEFAULTS.granuleLayout}).
-      --dictionary-size <n>  granules: train a compression dictionary of n bytes
-                             per store, kept in index.json (default none; at
-                             most 32768 with deflate-raw).
 
 Compression:
       --codec <codec>        Parquet files: zstd | snappy | uncompressed
@@ -146,9 +143,6 @@ async function main(argv: string[]): Promise<number> {
       ...(v.exclude !== undefined && { exclude: list(v.exclude)! }),
       ...(v["row-group-size"] !== undefined && { rowGroupSize: int("row-group-size", v["row-group-size"])! }),
       ...(v["page-size"] !== undefined && { pageSize: int("page-size", v["page-size"])! }),
-      ...(v["dictionary-size"] !== undefined && {
-        dictionarySize: int("dictionary-size", v["dictionary-size"], 0)!,
-      }),
       ...(v["granule-size"] !== undefined && { granuleSize: int("granule-size", v["granule-size"])! }),
       ...(v["sketch-values"] !== undefined && {
         sketchValues: int("sketch-values", v["sketch-values"], 0, 64)!,
@@ -191,7 +185,6 @@ function parse(argv: string[]) {
       store: { type: "string" },
       "granule-size": { type: "string" },
       "granule-layout": { type: "string" },
-      "dictionary-size": { type: "string" },
       codec: { type: "string" },
       "blob-codec": { type: "string" },
       "zstd-level": { type: "string" },

@@ -19,6 +19,11 @@ export type GetChunk = (
  * with an HTTP Range header for byte ranges. `init` is passed to every fetch
  * (headers, credentials, ...); its Range header is overridden.
  *
+ * Ranged requests default to `cache: "no-store"`. Chrome's HTTP cache lets one
+ * request per URL proceed at a time, so concurrent ranges of one file (the
+ * engine reads many) would wait for each other, one round trip each; and the
+ * engine keeps what it reads in memory anyway. `init.cache` overrides this.
+ *
  * A server that ignores Range would send whole files (for docs, the entire
  * dataset), so a non-206 reply to a ranged request is an error.
  */
@@ -30,7 +35,7 @@ export function fetchChunks(baseUrl: string | URL, init: RequestInit = {}): GetC
     const ranged = lo !== undefined || hi !== undefined;
     const headers = new Headers(init.headers);
     if (ranged) headers.set("Range", `bytes=${lo ?? 0}-${hi === undefined ? "" : hi - 1}`);
-    const res = await fetch(url, { ...init, headers });
+    const res = await fetch(url, { ...(ranged && { cache: "no-store" as const }), ...init, headers });
     if (!res.ok) throw new Error(`staticsearch: GET ${url} failed: HTTP ${res.status}`);
     if (ranged && res.status !== 206) {
       await res.body?.cancel();
