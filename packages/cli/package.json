@@ -1,0 +1,39 @@
+{
+  "name": "@staticsearch/cli",
+  "version": "0.1.0",
+  "description": "Build a staticsearch index from Parquet files.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wgoodall01/staticsearch.git",
+    "directory": "packages/cli"
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "bin": {
+    "staticsearch": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "bun build.ts"
+  },
+  "dependencies": {
+    "@staticsearch/web": "workspace:*"
+  },
+  "devDependencies": {
+    "hyparquet": "1.35.2",
+    "hyparquet-compressors": "1.1.5",
+    "hyparquet-writer": "0.18.10",
+    "tinyglobby": "0.2.17"
+  }
+}

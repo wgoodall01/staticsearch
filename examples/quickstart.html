@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<input id="q" placeholder="Search 2M nonprofits…">
+<ul id="results"></ul>
+<script type="module">
+  import { Index } from "../packages/web/dist/index.js";
+
+  const index = new Index({ baseUrl: "./eob/" });
+  const q = document.querySelector("#q"), list = document.querySelector("#results");
+  const render = (results) => list.replaceChildren(...results.map((r) => {
+    const li = document.createElement("li");
+    li.textContent = `${r.text}, ${r.row.CITY} ${r.row.STATE} ${r.row.EIN ?? "…"}`;
+    return li;
+  }));
+
+  let controller;
+  q.addEventListener("input", () => index.prefetch({ query: q.value }).catch(() => {}));
+  q.addEventListener("change", async () => { // Enter
+    controller?.abort();
+    controller = new AbortController();
+    const results = index.query({ query: q.value, signal: controller.signal });
+    try {
+      render(await results.eager);    // names (+ CITY, STATE) first…
+      render(await results.complete); // …then the lazy columns (EIN, …)
+    } catch (e) {
+      if (e.name !== "AbortError") throw e;
+    }
+  });
+</script>

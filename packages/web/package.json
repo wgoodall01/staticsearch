@@ -1,0 +1,40 @@
+{
+  "name": "@staticsearch/web",
+  "version": "0.1.0",
+  "description": "Full-text search over a static index on a CDN, from browsers, Bun and Node. No backend.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wgoodall01/staticsearch.git",
+    "directory": "packages/web"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./format": {
+      "types": "./dist/format.d.ts",
+      "default": "./dist/format.js"
+    },
+    "./worker.js": "./dist/worker.js"
+  },
+  "scripts": {
+    "build": "bun build.ts"
+  },
+  "dependencies": {
+    "fzstd": "0.1.1",
+    "hyparquet": "1.35.2"
+  }
+}

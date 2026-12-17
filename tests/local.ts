@@ -1,0 +1,41 @@
+// Pieces the Bun and Node runners share: the fixture server and a getChunk over
+// the local files.
+
+import { open } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { GetChunk } from "@staticsearch/web";
+import type { Env } from "./cases.ts";
+import { startServer, type TestServer } from "./server.ts";
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+export const INDEX_DIR = path.join(root, ".fixture", "index");
+
+export const fsGetChunk: GetChunk = async ({ subpath, range }) => {
+  const fh = await open(path.join(INDEX_DIR, subpath), "r");
+  try {
+    const lo = range.lo ?? 0;
+    const hi = range.hi ?? (await fh.stat()).size;
+    const buf = new Uint8Array(hi - lo);
+    let o = 0;
+    while (o < buf.length) {
+      const { bytesRead } = await fh.read(buf, o, buf.length - o, lo + o);
+      if (!bytesRead) break;
+      o += bytesRead;
+    }
+    return buf.subarray(0, o);
+  } finally {
+    await fh.close();
+  }
+};
+
+export async function localEnv(gc?: () => Promise<void>): Promise<{ env: Env; server: TestServer }> {
+  const server = await startServer({ index: INDEX_DIR });
+  const env: Env = {
+    indexUrl: `${server.url}/index/`,
+    noRangeUrl: `${server.url}/norange/`,
+    getChunk: fsGetChunk,
+    ...(gc && { gc }),
+  };
+  return { env, server };
+}
