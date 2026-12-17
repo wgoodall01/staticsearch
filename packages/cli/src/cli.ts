@@ -21,10 +21,9 @@ Required:
   -t, --text <column>        String column to search.
 
 Columns:
-  -e, --eager <cols>         Comma-separated columns returned with the first
-                             results, along with the text column. Default: none.
-  -l, --lazy <cols>          Comma-separated columns loaded after the first
-                             results. Default: every other column.
+  -c, --columns <cols>       Comma-separated columns to store and return with
+                             each result, besides the text column, in this
+                             order. Default: every column, in input order.
   -x, --exclude <cols>       Comma-separated columns to leave out of the index.
 
 Tuning:
@@ -106,8 +105,7 @@ async function main(argv: string[]): Promise<number> {
       inputs: positionals,
       out: v.out,
       text: v.text,
-      ...(v.eager !== undefined && { eager: list(v.eager)! }),
-      ...(v.lazy !== undefined && { lazy: list(v.lazy)! }),
+      ...(v.columns !== undefined && { columns: list(v.columns)! }),
       ...(v.exclude !== undefined && { exclude: list(v.exclude)! }),
       ...(v["granule-size"] !== undefined && { granuleSize: int("granule-size", v["granule-size"])! }),
       ...(v["sketch-values"] !== undefined && {
@@ -139,8 +137,7 @@ function parse(argv: string[]) {
     options: {
       out: { type: "string", short: "o" },
       text: { type: "string", short: "t" },
-      eager: { type: "string", short: "e" },
-      lazy: { type: "string", short: "l" },
+      columns: { type: "string", short: "c" },
       exclude: { type: "string", short: "x" },
       "granule-size": { type: "string" },
       "zstd-level": { type: "string" },

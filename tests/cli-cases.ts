@@ -1,4 +1,4 @@
-// CLI behavior: usage errors, input validation, and alternative codecs. Run by
+// CLI behavior: usage errors, input validation, and column selection. Run by
 // the Bun and Node runners (the CLI isn't a browser thing).
 
 import { execFile } from "node:child_process";
@@ -6,8 +6,10 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Index } from "@staticsearch/web";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { type Case, eq, ok } from "./cases.ts";
+import { fsGetChunk } from "./local.ts";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(root, "packages", "cli", "dist", "cli.js");
@@ -98,16 +100,10 @@ export const cliCases: Case[] = [
           "non-string text column",
         );
         expectFailure(
-          await cli(data, "-o", out, "-t", "name", "-e", "zip"),
+          await cli(data, "-o", out, "-t", "name", "-c", "city,zip"),
           1,
-          /eager column "zip"/,
-          "missing eager column",
-        );
-        expectFailure(
-          await cli(data, "-o", out, "-t", "name", "-e", "city", "-l", "city"),
-          1,
-          /both eager and lazy/,
-          "eager and lazy overlap",
+          /stored column "zip"/,
+          "missing stored column",
         );
         const other = path.join(out, "other.parquet");
         const buf = parquetWriteBuffer({ columnData: [{ name: "name", data: ["x"], type: "STRING" }] });
@@ -126,6 +122,21 @@ export const cliCases: Case[] = [
           /not a readable Parquet file/,
           "not Parquet",
         );
+      });
+    },
+  },
+  {
+    name: "cli: --columns picks the stored columns and their order",
+    async run() {
+      await withTmp(async (out) => {
+        const r = await cli(path.join(DATA, "*.parquet"), "-o", out, "-t", "name", "-c", "state,city", "-q");
+        eq(r.code, 0, `build (stderr: ${r.stderr})`);
+        const index = new Index({ getChunk: (req) => fsGetChunk(req, out) });
+        eq((await index.info()).columns, { text: "name", stored: ["name", "state", "city"] }, "columns");
+        const { results } = await index.query({ query: "red", limit: 5 });
+        ok(results.length > 0, "some results");
+        for (const x of results) eq(Object.keys(x.row), ["name", "state", "city"], "row columns");
+        await index.clear();
       });
     },
   },

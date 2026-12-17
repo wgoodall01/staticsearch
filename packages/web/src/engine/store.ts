@@ -6,9 +6,6 @@ import type { ColumnLayout, DocsStoreLayout } from "../format.ts";
 import { decompress } from "./codec.ts";
 import { type Ctx, memo, type RangeFile } from "./io.ts";
 
-/** The returned columns other than the indexed text. */
-export type FieldPart = "eager" | "lazy";
-
 /** docs.idx is read in aligned chunks of this size, and cached. */
 const IDX_CHUNK = 1024;
 
@@ -26,29 +23,25 @@ export class DocsStore {
 
   /** Indexed text of each docid. */
   async texts(docids: readonly number[], ctx: Ctx): Promise<Map<number, string>> {
-    const rows = await this.rows(docids, ctx);
+    const rows = await this.stored(docids, ctx);
     const key = this.columns.text;
     return new Map(docids.map((d) => [d, String(rows.get(d)![key] ?? "")]));
   }
 
-  /** The eager (other than text) or lazy columns of each docid, by source column name. */
-  async fields(
-    part: FieldPart,
-    docids: readonly number[],
-    ctx: Ctx,
-  ): Promise<Map<number, Record<string, unknown>>> {
-    const rows = await this.rows(docids, ctx);
-    const cols = part === "eager" ? this.columns.eager.slice(1) : this.columns.lazy;
+  /** Each docid's row: every stored column, by name, in order (missing ones null). */
+  async rows(docids: readonly number[], ctx: Ctx): Promise<Map<number, Record<string, unknown>>> {
+    const rows = await this.stored(docids, ctx);
+    const cols = this.columns.stored;
     return new Map(
       docids.map((d) => {
-        const row = rows.get(d)!;
-        return [d, Object.fromEntries(cols.map((c) => [c, row[c] ?? null]))] as const;
+        const r = rows.get(d)!;
+        return [d, Object.fromEntries(cols.map((c) => [c, r[c] ?? null]))];
       }),
     );
   }
 
-  /** The row object of each docid, a granule at a time. */
-  private async rows(docids: readonly number[], ctx: Ctx): Promise<Map<number, Record<string, unknown>>> {
+  /** Each docid's row object as docs.bin stores it, a granule at a time. */
+  private async stored(docids: readonly number[], ctx: Ctx): Promise<Map<number, Record<string, unknown>>> {
     const n = this.layout.granuleSize;
     const out = new Map<number, Record<string, unknown>>();
     const byGranule = new Map<number, number[]>();

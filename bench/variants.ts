@@ -11,7 +11,7 @@ export interface Variant {
 }
 
 /** The quickstart's columns: search NAME, show CITY and STATE first. */
-export const BASE_ARGS = ["--text", "NAME", "--eager", "CITY,STATE"];
+export const BASE_ARGS = ["--text", "NAME"];
 
 export const VARIANTS: Variant[] = [
   {

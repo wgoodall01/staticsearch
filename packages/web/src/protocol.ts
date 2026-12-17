@@ -1,7 +1,7 @@
 // Messages between the main thread (Index) and the search worker, and the
 // statistics types both sides share.
 
-import type { ColumnLayout, IndexManifest, MatchTier } from "./format.ts";
+import type { IndexManifest, MatchTier } from "./format.ts";
 
 /** Network cost of one operation. Bytes served from the worker's cache count zero. */
 export interface FetchStats {
@@ -9,7 +9,7 @@ export interface FetchStats {
   requests: number;
   /** Bytes received. */
   bytes: number;
-  /** The same, by kind of data: "postings", "sketches", "docs:text", ... */
+  /** The same, by kind of data: "postings", "sketches", "docs", ... */
   byKind: Record<string, { requests: number; bytes: number }>;
 }
 
@@ -53,13 +53,6 @@ export interface QueryArgs {
   handle: number;
   query: string;
   limit: number;
-  /** Also read the lazy columns before replying. */
-  includeLazy: boolean;
-}
-
-export interface RowsArgs {
-  handle: number;
-  docids: number[];
 }
 
 export interface PrefetchArgs {
@@ -75,24 +68,15 @@ export interface WireHit {
   docid: number;
   tier: MatchTier;
   text: string;
-  /** Eager columns other than the text column. */
-  eager: Record<string, unknown>;
-  /** Lazy columns, when requested. */
-  lazy?: Record<string, unknown>;
+  /** Every stored column, by name. */
+  row: Record<string, unknown>;
 }
 
 export interface QueryReply {
   hits: WireHit[];
-  columns: ColumnLayout;
   /** More matches exist beyond `limit`. */
   more: boolean;
   plan: QueryPlan;
-  stats: FetchStats;
-  ms: number;
-}
-
-export interface RowsReply {
-  rows: Record<string, unknown>[];
   stats: FetchStats;
   ms: number;
 }
@@ -101,7 +85,6 @@ export interface Ops {
   open: { args: OpenArgs; result: null };
   info: { args: HandleArgs; result: IndexManifest };
   query: { args: QueryArgs; result: QueryReply };
-  rows: { args: RowsArgs; result: RowsReply };
   prefetch: { args: PrefetchArgs; result: FetchStats };
   clear: { args: HandleArgs; result: null };
 }

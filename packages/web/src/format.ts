@@ -64,8 +64,8 @@ export interface IndexManifest {
 
 /**
  * docs.bin holds granules of `granuleSize` consecutive docids, each a zstd frame
- * of a JSON array of row objects (source column names; the text column first,
- * then the eager and the lazy columns). docs.idx holds each granule's byte offset
+ * of a JSON array of row objects: the {@link ColumnLayout.stored} columns by
+ * name, in that order. docs.idx holds each granule's byte offset
  * in docs.bin as an `offsetBytes`-wide unsigned LE integer, plus the end.
  */
 export interface DocsStoreLayout {
@@ -84,14 +84,12 @@ export interface SketchParams {
   hash: "murmur3-fmix32(docid)";
 }
 
-/** Which source columns a search returns, by their names in the input. */
+/** Which input columns the index stores, by name. */
 export interface ColumnLayout {
   /** The indexed (searchable) column. */
   text: string;
-  /** Columns returned with the first results, in order. Always starts with `text`. */
-  eager: string[];
-  /** Columns loaded after the first results. */
-  lazy: string[];
+  /** Every column a result's row has, in order: `text` first. */
+  stored: string[];
 }
 
 /** Text normalization: lowercase, every run of non-letters/digits → one space, trimmed. */

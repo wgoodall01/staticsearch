@@ -17,7 +17,7 @@ e.g. `duckdb -c "COPY (FROM 'eo*.csv') TO 'eob.parquet'"`).
 ```sh
 git clone https://github.com/wgoodall01/staticsearch && cd staticsearch
 bun install && bun run build
-node packages/cli/dist/cli.js eob.parquet --out examples/eob --text NAME --eager CITY,STATE
+node packages/cli/dist/cli.js eob.parquet --out examples/eob --text NAME
 bun examples/serve.ts    # then open http://localhost:3000/examples/quickstart.html
 ```
 
@@ -35,7 +35,7 @@ bun examples/serve.ts    # then open http://localhost:3000/examples/quickstart.h
   const q = document.querySelector("#q"), list = document.querySelector("#results");
   const render = (results) => list.replaceChildren(...results.map((r) => {
     const li = document.createElement("li");
-    li.textContent = `${r.text}, ${r.row.CITY} ${r.row.STATE} ${r.row.EIN ?? "…"}`;
+    li.textContent = `${r.text}, ${r.row.CITY} ${r.row.STATE} (EIN ${r.row.EIN})`;
     return li;
   }));
 
@@ -44,10 +44,9 @@ bun examples/serve.ts    # then open http://localhost:3000/examples/quickstart.h
   q.addEventListener("change", async () => { // Enter
     controller?.abort();
     controller = new AbortController();
-    const results = index.query({ query: q.value, signal: controller.signal });
     try {
-      render(await results.eager);    // names (+ CITY, STATE) first…
-      render(await results.complete); // …then the lazy columns (EIN, …)
+      const { results } = await index.query({ query: q.value, signal: controller.signal });
+      render(results);
     } catch (e) {
       if (e.name !== "AbortError") throw e;
     }
@@ -146,8 +145,8 @@ bytes and no scoring.
    the top *n* without verifying every candidate. If verification keeps finding
    worse-than-expected matches, the walk fetches another tier list mid-query.
 5. **Rows.** A granule holds whole rows, so a hit's row is already loaded once
-   its text is verified. `ResultSet.eager` and `ResultSet.complete` resolve
-   one after the other with no further reads.
+   its text is verified: results come back with every stored column and no
+   further reads.
 
 **Prefetch.** Called on each keystroke, `prefetch` runs steps 1–3 without
 verifying anything, so by Enter the posting lists are in memory and the query
@@ -259,41 +258,34 @@ const index = new Index({
 });
 ```
 
-### `index.query(options): ResultSet`
+### `index.query(options): Promise<QueryResult>`
 
 ```ts
 query(options: {
   query: string;
   limit?: number;       // default 20
-  lazy?: boolean;       // default true
   signal?: AbortSignal;
-}): ResultSet<R>;
+}): Promise<QueryResult<R>>;
 ```
 
-Runs a search and returns at once. Results are every document whose normalized
-text contains every query term, best first. If no term has 3+ characters, the
-result is empty and `stats.plan.searchable` is `false`.
+Runs a search. Results are every document whose normalized text contains every
+query term, best first, each with its whole row. If no term has 3+ characters,
+the result is empty and `stats.plan.searchable` is `false`.
 
-- **`lazy: true`** (default): `eager` resolves with the hits and their eager
-  columns, then `complete` with every column. The granules the hits were
-  verified from already hold whole rows, so `complete` costs no further reads.
-- **`lazy: false`**: `eager` and `complete` resolve together, both with full
-  rows.
 - Asking for the same query again with a bigger `limit` continues the previous
   search; the results already found aren't recomputed. So a "show more" button
   is `index.query({ query, limit: shown + 20 })`.
-- **`signal`**: aborting rejects every pending promise of the ResultSet with a
-  `DOMException` named `AbortError`, and stops the worker at its next step.
+- **`signal`**: aborting rejects the promise with a `DOMException` named
+  `AbortError`, and stops the worker at its next step.
 - Throws `RangeError` synchronously if `limit` isn't an integer ≥ 0.
 
 ```ts
-class ResultSet<R extends Row = Row> {
-  readonly query: string;
-  readonly limit: number;
-  readonly eager: Promise<Result<Partial<R>>[]>; // eager columns only
-  readonly complete: Promise<Result<R>[]>;       // every column
-  readonly more: Promise<boolean>;               // more matches beyond `limit`
-  readonly stats: Promise<QueryStats>;           // resolves with `complete`
+interface QueryResult<R = Row> {
+  query: string;
+  limit: number;
+  results: Result<R>[];
+  more: boolean;      // more matches beyond `limit`
+  stats: QueryStats;
 }
 
 interface Result<R = Row> {
@@ -301,31 +293,28 @@ interface Result<R = Row> {
   tier: 0 | 1 | 2 | 3;
   match: "phrase" | "phrase-start" | "word-starts" | "substring";
   text: string;       // the indexed column's value
-  row: R;             // source columns by name (see "Values" under the CLI)
-  complete: boolean;  // whether `row` has the lazy columns too
+  row: R;             // stored columns by name, text first (see "Values" under the CLI)
 }
 ```
 
 ```ts
-const rs = index.query({ query: "red cross", limit: 10 });
-show(await rs.eager);     // render names now
-show(await rs.complete);  // fill in the rest
-if (await rs.more) showMoreButton();
+const { results, more } = await index.query({ query: "red cross", limit: 10 });
+show(results);
+if (more) showMoreButton();
 ```
 
 Statistics, for monitoring or for showing what a query cost:
 
 ```ts
 interface QueryStats extends FetchStats {
-  lazy: FetchStats;                        // the lazy-column step's share
-  ms: { eager: number; complete: number }; // from query() to each promise
+  ms: number;       // from query() to its results
   plan: QueryPlan;
 }
 
 interface FetchStats {
   requests: number; // range requests (or getChunk calls) made
   bytes: number;    // bytes received; cache hits count zero
-  byKind: Record<string, { requests: number; bytes: number }>; // "postings", "docs:text", ...
+  byKind: Record<string, { requests: number; bytes: number }>; // "postings", "docs", ...
 }
 
 interface QueryPlan {
@@ -375,7 +364,7 @@ interface IndexManifest {
   store: { granuleSize: number; offsetBytes: 4 | 8 }; // docs.bin granules; docs.idx entry width
   sketch: { values: number; bytesPerValue: 4; stride: number; empty: number; hash: "murmur3-fmix32(docid)" };
   tokenizer: { normalize: string; pad: string };
-  columns: { text: string; eager: string[]; lazy: string[] }; // source column names
+  columns: { text: string; stored: string[] }; // input column names; stored starts with text
   build: { tool: string; seconds: number; at: string; inputs: number; skippedRows: number };
 }
 ```
@@ -431,8 +420,7 @@ file order, then row order.
 |---|---|---|
 | `-o, --out <dir>` | required | Output directory, created if missing. Existing index files in it are replaced. |
 | `-t, --text <column>` | required | The string column to search. Rows whose normalized text is empty are skipped (counted in `build.skippedRows`). |
-| `-e, --eager <cols>` | none | Comma-separated columns returned with the first results (`ResultSet.eager`), besides the text column. |
-| `-l, --lazy <cols>` | all others | Comma-separated columns loaded after the first results (`ResultSet.complete`). |
+| `-c, --columns <cols>` | all | Comma-separated columns to store and return with each result, besides the text column, in this order. |
 | `-x, --exclude <cols>` | none | Comma-separated columns to leave out of the index. |
 | `--granule-size <n>` | 32 | Documents per granule of `docs.bin`. Reading a row costs its whole granule; smaller granules compress worse. |
 | `--zstd-level <n>` | 9 | zstd level, 1–22, of posting lists and granules. The postings directory always gets at least 19. Level 19 makes queries ~4% smaller and the build ~3× slower. |
@@ -463,13 +451,13 @@ const manifest = await buildIndex({
   inputs: ["data/*.parquet"],
   out: "public/orgs",
   text: "NAME",
-  eager: ["CITY", "STATE"],
+  columns: ["EIN", "CITY", "STATE"],
   log: console.error,
 });
 ```
 
 `buildIndex` takes the CLI's options in camelCase (`granuleSize`, `zstdLevel`,
-`sketchValues`, `exclude`, `lazy`) and returns the `IndexManifest` it
+`sketchValues`, `columns`, `exclude`) and returns the `IndexManifest` it
 wrote to `index.json`.
 
 ## Development

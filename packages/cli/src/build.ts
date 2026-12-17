@@ -39,10 +39,8 @@ export interface BuildOptions {
   out: string;
   /** The column to index. */
   text: string;
-  /** Columns returned with the first results, besides the text column. */
-  eager?: string[];
-  /** Columns loaded after the first results. Default: every other column. */
-  lazy?: string[];
+  /** Columns to store besides the text column, in this order. Default: every column, in input order. */
+  columns?: string[];
   /** Columns to leave out of the index entirely. */
   exclude?: string[];
   /** Documents per granule of docs.bin. */
@@ -84,7 +82,7 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
   const layout = planColumns(columns, options);
   const totalRows = files.reduce((n, f) => n + f.rows, 0);
   log(`${files.length} input file${files.length === 1 ? "" : "s"}, ${totalRows.toLocaleString()} rows`);
-  log(`text: ${layout.text}; eager: ${layout.eager.join(", ")}; lazy: ${layout.lazy.join(", ") || "(none)"}`);
+  log(`text: ${layout.text}; stored: ${layout.stored.join(", ")}`);
 
   await mkdir(options.out, { recursive: true });
   const work = await mkdtemp(path.join(os.tmpdir(), "staticsearch-"));
@@ -201,10 +199,10 @@ function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Decide which input columns go where. */
+/** Decide which input columns are stored, in what order. */
 export function planColumns(
   columns: readonly InputColumn[],
-  { text, eager = [], lazy, exclude = [] }: Pick<BuildOptions, "text" | "eager" | "lazy" | "exclude">,
+  { text, columns: wanted, exclude = [] }: Pick<BuildOptions, "text" | "columns" | "exclude">,
 ): ColumnLayout {
   const names = columns.map((c) => c.name);
   const check = (what: string, list: readonly string[]) => {
@@ -216,19 +214,15 @@ export function planColumns(
     }
   };
   check("text", [text]);
-  check("eager", eager);
-  check("lazy", lazy ?? []);
+  check("stored", wanted ?? []);
   check("excluded", exclude);
   const textCol = columns.find((c) => c.name === text)!;
   if (!/^BYTE_ARRAY\/(STRING|UTF8)$/.test(textCol.type)) {
     throw new Error(`text column ${text} must be a string column (it is ${textCol.type})`);
   }
   if (exclude.includes(text)) throw new Error(`the text column ${text} can't be excluded`);
-  const eagerCols = [text, ...eager.filter((c) => c !== text && !exclude.includes(c))];
-  const lazyCols = (lazy ?? names).filter((c) => !eagerCols.includes(c) && !exclude.includes(c));
-  const dupes = (lazy ?? []).filter((c) => eager.includes(c));
-  if (dupes.length) throw new Error(`columns can't be both eager and lazy: ${dupes.join(", ")}`);
-  return { text, eager: [...new Set(eagerCols)], lazy: [...new Set(lazyCols)] };
+  const others = (wanted ?? names).filter((c) => c !== text && !exclude.includes(c));
+  return { text, stored: [text, ...new Set(others)] };
 }
 
 /** One zstd frame. */
@@ -329,7 +323,7 @@ function writeFileSyncAll(file: string, bytes: Uint8Array): void {
 // ------------------------------------------------------------------ docs
 
 /**
- * Each input row's columns other than the text (eager, then lazy), as the
+ * Each input row's stored columns other than the text, as the
  * members of a JSON object without its braces ("" for none), by input row number.
  */
 interface Fields {
@@ -338,8 +332,9 @@ interface Fields {
 }
 
 /**
- * Pack each input row's eager and lazy columns as JSON into a scratch file, in
- * input order: docid order is a permutation of it, so it can't be streamed.
+ * Pack each input row's stored columns but the text as JSON into a scratch
+ * file, in input order: docid order is a permutation of it, so it can't be
+ * streamed.
  */
 async function spillFields(
   files: Awaited<ReturnType<typeof openInputs>>["files"],
@@ -347,7 +342,7 @@ async function spillFields(
   n: number,
   spillPath: string,
 ): Promise<Fields> {
-  const packed = [...layout.eager.slice(1), ...layout.lazy];
+  const packed = layout.stored.slice(1);
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   const at = new Float64Array(n);

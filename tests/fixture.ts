@@ -19,7 +19,7 @@ export interface FixtureRecord {
 }
 
 /** CLI options the fixture index is built with. */
-export const BUILD_ARGS = ["--text", "name", "--eager", "city,state", "--exclude", "secret"];
+export const BUILD_ARGS = ["--text", "name", "--exclude", "secret"];
 
 /**
  * More indexes of the same records, built with BUILD_ARGS plus these options.
@@ -31,8 +31,8 @@ export const VARIANTS: Record<string, string[]> = {
   "sketch-4": ["--sketch-values", "4"],
 };
 
-export const EAGER_COLUMNS = ["name", "city", "state"];
-export const LAZY_COLUMNS = ["id", "revenue", "score", "active", "founded"];
+/** The columns a result's row has, in order: the text column, then the input's order. */
+export const STORED_COLUMNS = ["name", "id", "city", "state", "revenue", "score", "active", "founded"];
 
 // Words chosen to exercise ranking: shared prefixes/suffixes ("red", "fred",
 // "redwood"), run-together words ("afoundation"), short words, Unicode.

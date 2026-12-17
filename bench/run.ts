@@ -34,7 +34,7 @@ export interface Round {
   bytes: number;
 }
 
-/** What one phase of a query read. */
+/** What an operation read. */
 export interface Cost {
   bytes: number;
   requests: number;
@@ -50,11 +50,9 @@ export interface QueryRun {
   results: number;
   /** Top results' docids, to check every variant returns the same. */
   docids: number[];
-  /** Until the first results (texts + eager columns) are ready. */
-  eager: Cost;
-  /** Until every column of the results is ready (includes `eager`). */
-  complete: Cost;
-  /** Bytes until complete by kind of data, as the library counts them ("postings", "docs:text", ...). */
+  /** Until the results (with their rows) are ready. */
+  cost: Cost;
+  /** Bytes by kind of data, as the library counts them ("postings", "docs", ...). */
   byKind: Record<string, number>;
 }
 
@@ -63,7 +61,7 @@ export interface VariantRun {
   /** The index variant measured, and the client setting if not the default. */
   index: string;
   client?: string;
-  /** Opening the index (index.json, directory, store metadata): paid once per page load. */
+  /** Opening the index (index.json, the postings directory): paid once per page load. */
   open: Cost;
   queries: QueryRun[];
 }
@@ -208,23 +206,16 @@ async function runVariant(name: string, client?: string): Promise<VariantRun> {
       rec.reset();
       const index = new Index({ getChunk: rec.getChunk });
       const start = rec.mark();
-      await index.info(); // open: index.json, directory, store metadata
+      await index.info(); // open: index.json and the postings directory
       opened ??= rec.since(start);
       const from = rec.mark();
-      const rs = index.query({ query, limit: 20 });
-      const eagerResults = await watchdog(rs.eager, `${name}: ${query}: eager`, rec);
-      const eager = rec.since(from);
-      const results = await watchdog(rs.complete, `${name}: ${query}: complete`, rec);
-      const complete = rec.since(from);
-      const stats = await watchdog(rs.stats, `${name}: ${query}: stats`, rec);
-      if (eagerResults.length !== results.length) throw new Error(`${name}: ${query}: eager/complete differ`);
+      const { results, stats } = await watchdog(index.query({ query, limit: 20 }), `${name}: ${query}`, rec);
       queries.push({
         query,
         group,
         results: results.length,
         docids: results.map((r) => r.docid),
-        eager,
-        complete,
+        cost: rec.since(from),
         byKind: Object.fromEntries(Object.entries(stats.byKind).map(([k, v]) => [k, v.bytes])),
       });
       await index.clear();
@@ -257,10 +248,8 @@ async function runVariant(name: string, client?: string): Promise<VariantRun> {
       run.queries.reduce((n, q) => n + f(q), 0) / run.queries.length;
     console.log(
       `${run.variant.padEnd(26)} open ${kb(run.open.bytes)}/${run.open.requests} req/${run.open.rounds.length} rt; ` +
-        `first results ${kb(mean((q) => q.eager.bytes))}/${mean((q) => q.eager.requests).toFixed(0)} req/` +
-        `${mean((q) => q.eager.rounds.length).toFixed(1)} rt; ` +
-        `complete ${kb(mean((q) => q.complete.bytes))}/${mean((q) => q.complete.requests).toFixed(0)} req/` +
-        `${mean((q) => q.complete.rounds.length).toFixed(1)} rt (${((performance.now() - t0) / 1000).toFixed(0)}s)`,
+        `query ${kb(mean((q) => q.cost.bytes))}/${mean((q) => q.cost.requests).toFixed(0)} req/` +
+        `${mean((q) => q.cost.rounds.length).toFixed(1)} rt (${((performance.now() - t0) / 1000).toFixed(0)}s)`,
     );
   }
 }

@@ -8,21 +8,15 @@
  * import { Index } from "@staticsearch/web";
  *
  * const index = new Index({ baseUrl: "https://cdn.example.com/orgs/" });
- * const results = index.query({ query: "red cross", limit: 10 });
- * for (const r of await results.eager) console.log(r.text);
+ * const { results } = await index.query({ query: "red cross", limit: 10 });
+ * for (const r of results) console.log(r.text, r.row);
  * ```
  */
 
-import {
-  type ColumnLayout,
-  type IndexManifest,
-  MATCH_KINDS,
-  type MatchKind,
-  type MatchTier,
-} from "./format.ts";
+import { type IndexManifest, MATCH_KINDS, type MatchKind, type MatchTier } from "./format.ts";
 import type { GetChunk } from "./chunks.ts";
 import { type Pool, poolFor, poolStats } from "./pool.ts";
-import type { FetchStats, QueryPlan, QueryReply, WireHit } from "./protocol.ts";
+import type { FetchStats, QueryPlan } from "./protocol.ts";
 
 export type { ColumnLayout, IndexManifest, MatchKind, MatchTier } from "./format.ts";
 export { MATCH_KINDS, MIN_TERM_LENGTH, normalize } from "./format.ts";
@@ -65,12 +59,6 @@ export interface QueryOptions {
   query: string;
   /** Maximum results. Default 20. */
   limit?: number;
-  /**
-   * Default true: `eager` resolves as soon as the eager columns are loaded, and the
-   * lazy columns load afterwards (`complete`). With false, everything loads in
-   * one step, and `eager` and `complete` resolve together with full rows.
-   */
-  lazy?: boolean;
   /** Abort the query. Its promises reject with an `AbortError` DOMException. */
   signal?: AbortSignal;
 }
@@ -90,116 +78,29 @@ export interface Result<R = Row> {
   match: MatchKind;
   /** The indexed text. */
   text: string;
-  /** The document's columns: only the eager ones until `complete` is true. */
+  /** The document's stored columns, by name. */
   row: R;
-  /** Whether `row` has every column (lazy ones included). */
-  complete: boolean;
 }
 
 /** What a query cost and how it ran. */
 export interface QueryStats extends FetchStats {
-  /** Of the totals, what loading the lazy columns cost. */
-  lazy: FetchStats;
-  /** Milliseconds from `query()` to the eager results and to complete results. */
-  ms: { eager: number; complete: number };
+  /** Milliseconds from `query()` to its results. */
+  ms: number;
   plan: QueryPlan;
 }
 
+/** The results of one query. */
+export interface QueryResult<R = Row> {
+  query: string;
+  limit: number;
+  /** Best first: by match tier, then shortest text. */
+  results: Result<R>[];
+  /** Whether more results exist beyond `limit`. */
+  more: boolean;
+  stats: QueryStats;
+}
+
 const DEFAULT_LIMIT = 20;
-const ZERO: FetchStats = { requests: 0, bytes: 0, byKind: {} };
-
-function mergeStats(a: FetchStats, b: FetchStats): FetchStats {
-  const byKind = structuredClone(a.byKind);
-  for (const [k, v] of Object.entries(b.byKind)) {
-    const x = (byKind[k] ??= { requests: 0, bytes: 0 });
-    x.requests += v.requests;
-    x.bytes += v.bytes;
-  }
-  return { requests: a.requests + b.requests, bytes: a.bytes + b.bytes, byKind };
-}
-
-function buildRow(columns: ColumnLayout, hit: WireHit, lazy: Row | undefined): Row {
-  const row: Row = {};
-  for (const c of columns.eager) row[c] = c === columns.text ? hit.text : (hit.eager[c] ?? null);
-  if (lazy) for (const c of columns.lazy) row[c] = lazy[c] ?? null;
-  return row;
-}
-
-/** Mark a promise as handled (its rejection still reaches anyone awaiting it). */
-function quiet<T>(p: Promise<T>): Promise<T> {
-  p.catch(() => {});
-  return p;
-}
-
-/**
- * The results of one query. Results arrive in two steps: `eager` (each row has
- * the index's eager columns, e.g. the name) and then `complete` (every column).
- * Rendering `eager` immediately and filling in from `complete` makes results
- * appear as fast as possible.
- */
-export class ResultSet<R extends Row = Row> {
-  /** Results with the eager columns. */
-  readonly eager: Promise<Result<Partial<R>>[]>;
-  /** The same results with every column. */
-  readonly complete: Promise<Result<R>[]>;
-  /** Whether more results exist beyond `limit` (resolves with `eager`). */
-  readonly more: Promise<boolean>;
-  /** Cost and plan (resolves with `complete`). */
-  readonly stats: Promise<QueryStats>;
-
-  /** @internal Use {@link Index.query}. */
-  constructor(
-    readonly query: string,
-    readonly limit: number,
-    run: () => Promise<{ reply: QueryReply; eagerMs: number }>,
-    fill: (reply: QueryReply) => Promise<{ rows: Row[] | null; stats: FetchStats; ms: number }>,
-  ) {
-    const t0 = performance.now();
-    const first = quiet(run());
-    this.eager = quiet(
-      first.then(({ reply }) =>
-        reply.hits.map((h) => {
-          const complete = h.lazy !== undefined || !reply.columns.lazy.length;
-          return {
-            docid: h.docid,
-            tier: h.tier,
-            match: MATCH_KINDS[h.tier],
-            text: h.text,
-            row: buildRow(reply.columns, h, h.lazy) as Partial<R>,
-            complete,
-          };
-        }),
-      ),
-    );
-    this.more = quiet(first.then(({ reply }) => reply.more));
-    const second = quiet(
-      first.then(async ({ reply, eagerMs }) => {
-        const filled = await fill(reply);
-        return { reply, eagerMs, filled, completeMs: performance.now() - t0 };
-      }),
-    );
-    this.complete = quiet(
-      second.then(({ reply, filled }) =>
-        reply.hits.map((h, i) => ({
-          docid: h.docid,
-          tier: h.tier,
-          match: MATCH_KINDS[h.tier],
-          text: h.text,
-          row: buildRow(reply.columns, h, h.lazy ?? filled.rows?.[i] ?? {}) as R,
-          complete: true,
-        })),
-      ),
-    );
-    this.stats = quiet(
-      second.then(({ reply, eagerMs, filled, completeMs }) => ({
-        ...mergeStats(reply.stats, filled.stats),
-        lazy: filled.stats,
-        ms: { eager: eagerMs, complete: completeMs },
-        plan: reply.plan,
-      })),
-    );
-  }
-}
 
 let nextHandle = 1;
 
@@ -266,33 +167,28 @@ export class Index<R extends Row = Row> {
 
   /**
    * Search. Results are every document whose normalized text contains every
-   * query term, best first: by match tier, then shortest text. Asking again for
-   * the same query with a larger `limit` continues the previous search.
+   * query term, best first: by match tier, then shortest text, each with its
+   * whole row. Asking again for the same query with a larger `limit` continues
+   * the previous search. Throws synchronously on an invalid `limit`.
    */
-  query({ query, limit = DEFAULT_LIMIT, lazy = true, signal }: QueryOptions): ResultSet<R> {
+  query({ query, limit = DEFAULT_LIMIT, signal }: QueryOptions): Promise<QueryResult<R>> {
     if (typeof query !== "string") throw new TypeError("staticsearch: query must be a string");
     if (!Number.isInteger(limit) || limit < 0)
       throw new RangeError("staticsearch: limit must be an integer ≥ 0");
     const t0 = performance.now();
-    return new ResultSet<R>(
+    return this.pool.call("query", { handle: this.handle, query, limit }, signal).then((reply) => ({
       query,
       limit,
-      async () => {
-        const reply = await this.pool.call(
-          "query",
-          { handle: this.handle, query, limit, includeLazy: !lazy },
-          signal,
-        );
-        return { reply, eagerMs: performance.now() - t0 };
-      },
-      async (reply) => {
-        if (!lazy || !reply.columns.lazy.length || !reply.hits.length)
-          return { rows: null, stats: ZERO, ms: 0 };
-        const docids = reply.hits.map((h) => h.docid);
-        const r = await this.pool.call("rows", { handle: this.handle, docids }, signal);
-        return { rows: r.rows, stats: r.stats, ms: r.ms };
-      },
-    );
+      results: reply.hits.map((h) => ({
+        docid: h.docid,
+        tier: h.tier,
+        match: MATCH_KINDS[h.tier],
+        text: h.text,
+        row: h.row as R,
+      })),
+      more: reply.more,
+      stats: { ...reply.stats, ms: performance.now() - t0, plan: reply.plan },
+    }));
   }
 
   /**
