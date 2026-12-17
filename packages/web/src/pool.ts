@@ -1,19 +1,8 @@
 // The main-thread side of the worker protocol: one shared search worker per
 // worker URL, created on first use and terminated when no index uses it.
 
+import type { ChunkRequest, GetChunk } from "./chunks.ts";
 import type { FromWorker, OpName, Ops, ToWorker } from "./protocol.ts";
-
-/** A byte range of one index file: `lo` inclusive, `hi` exclusive; omitted means file start / end. */
-export interface ChunkRequest {
-  /** Path of the file relative to the index prefix, e.g. "postings.bin". */
-  subpath: string;
-  range: { lo?: number; hi?: number };
-}
-
-/** Supplies index bytes in place of HTTP. Must return exactly the requested bytes. */
-export type GetChunk = (
-  request: ChunkRequest,
-) => Promise<Uint8Array | ArrayBuffer> | Uint8Array | ArrayBuffer;
 
 interface WorkerLike {
   post(msg: ToWorker, transfer?: Transferable[]): void;

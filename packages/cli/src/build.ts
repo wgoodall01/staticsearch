@@ -8,7 +8,8 @@
 //   2. Postings: the distinct trigrams of " " + normalize(text) + " " for every
 //      document, as one compressed list per trigram, plus a sketch per list.
 //   3. Docs: every other kept column, serialized as JSON into a scratch file in
-//      input order, then written to docs.parquet in docid order.
+//      input order, then written in docid order to the docs store: docs.parquet,
+//      or granules (runs of consecutive docids, each one compressed JSON array).
 
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { mkdir, mkdtemp, open, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -16,13 +17,18 @@ import os from "node:os";
 import path from "node:path";
 import { deflateRawSync, constants as zc, zstdCompressSync } from "node:zlib";
 import {
+  BLOB_CODECS,
+  type BlobCodec,
   bottomK,
   type ColumnLayout,
   codePointLength,
   DOCS_COLUMNS,
   encodeDeltaVarint,
+  type DocsStoreLayout,
   FORMAT,
-  type IndexFile,
+  type GranuleStore,
+  type GranuleStoreLayout,
+  type GranuleStoreName,
   type IndexManifest,
   normalize,
   padded,
@@ -32,7 +38,15 @@ import {
 import { fileWriter, ParquetWriter, parquetWriteBuffer, schemaFromColumnData } from "hyparquet-writer";
 import { type InputColumn, openInputs, readRowGroups, resolveInputs } from "./input.ts";
 
+/** Compression of the Parquet files (docs.parquet, the postings directory). */
 export type Codec = "zstd" | "snappy" | "uncompressed";
+export const CODECS: readonly Codec[] = ["zstd", "snappy", "uncompressed"];
+
+export type StoreFormat = "parquet" | "granules";
+export const STORE_FORMATS: readonly StoreFormat[] = ["parquet", "granules"];
+export type GranuleLayout = GranuleStoreLayout["layout"];
+export const GRANULE_LAYOUTS: readonly GranuleLayout[] = ["rows", "columns"];
+export { BLOB_CODECS, type BlobCodec };
 
 export interface BuildOptions {
   /** Input Parquet files: paths or glob patterns. */
@@ -47,24 +61,42 @@ export interface BuildOptions {
   lazy?: string[];
   /** Columns to leave out of the index entirely. */
   exclude?: string[];
+  /** Where documents are stored: docs.parquet, or granules of consecutive docids. */
+  store?: StoreFormat;
   /** Rows per docs.parquet row group. */
   rowGroupSize?: number;
   /** Target uncompressed docs.parquet page size, in bytes. */
   pageSize?: number;
+  /** Documents per granule (granule store). */
+  granuleSize?: number;
+  /** Granule store: whole rows together, or text / eager / lazy in separate stores. */
+  granuleLayout?: GranuleLayout;
   /** Compression for the Parquet files. */
   codec?: Codec;
-  /** Hashes per posting-list sketch. */
+  /** Compression for posting lists and granules. */
+  blobCodec?: BlobCodec;
+  /** zstd compression level (1–22) wherever zstd is used. */
+  zstdLevel?: number;
+  /** Hashes per posting-list sketch; 0 for no sketches. */
   sketchValues?: number;
   /** Progress messages (default: none). */
   log?: (message: string) => void;
 }
 
 export const DEFAULTS = {
+  store: "parquet" as StoreFormat,
   rowGroupSize: 16384,
   pageSize: 16384,
+  granuleSize: 128,
+  granuleLayout: "rows" as GranuleLayout,
   codec: "zstd" as Codec,
+  blobCodec: "deflate-raw" as BlobCodec,
+  zstdLevel: 9,
   sketchValues: 8,
 };
+
+/** The postings directory is read whole at startup: compress it at least this hard. */
+const DIRECTORY_ZSTD_LEVEL = 19;
 
 const SKETCH_EMPTY = 0xffffffff;
 const TOOL = "@staticsearch/cli";
@@ -75,10 +107,21 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
   const log = options.log ?? (() => {});
   const rowGroupSize = positiveInt("rowGroupSize", options.rowGroupSize ?? DEFAULTS.rowGroupSize);
   const pageSize = positiveInt("pageSize", options.pageSize ?? DEFAULTS.pageSize);
-  const sketchValues = positiveInt("sketchValues", options.sketchValues ?? DEFAULTS.sketchValues);
-  const codec = options.codec ?? DEFAULTS.codec;
-  if (!["zstd", "snappy", "uncompressed"].includes(codec))
-    throw new Error(`unknown codec ${JSON.stringify(codec)}`);
+  const granuleSize = positiveInt("granuleSize", options.granuleSize ?? DEFAULTS.granuleSize);
+  const sketchValues = options.sketchValues ?? DEFAULTS.sketchValues;
+  if (!Number.isInteger(sketchValues) || sketchValues < 0 || sketchValues > 64)
+    throw new Error(`sketchValues must be an integer from 0 to 64 (got ${sketchValues})`);
+  const zstdLevel = options.zstdLevel ?? DEFAULTS.zstdLevel;
+  if (!Number.isInteger(zstdLevel) || zstdLevel < 1 || zstdLevel > 22)
+    throw new Error(`zstdLevel must be an integer from 1 to 22 (got ${zstdLevel})`);
+  const codec = oneOf("codec", options.codec ?? DEFAULTS.codec, CODECS);
+  const blobCodec = oneOf("blobCodec", options.blobCodec ?? DEFAULTS.blobCodec, BLOB_CODECS);
+  const store = oneOf("store", options.store ?? DEFAULTS.store, STORE_FORMATS);
+  const granuleLayout = oneOf(
+    "granuleLayout",
+    options.granuleLayout ?? DEFAULTS.granuleLayout,
+    GRANULE_LAYOUTS,
+  );
 
   const paths = await resolveInputs(options.inputs);
   const { files, columns } = await openInputs(paths);
@@ -121,33 +164,58 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
     );
 
     // ---- 2. postings
-    const tmp = (name: IndexFile) => path.join(options.out, `${name}.tmp`);
-    const postings = writePostings(texts, order, sketchValues, codec, {
-      bin: tmp("postings.bin"),
-      sketch: tmp("postings.sketch.bin"),
-      idx: tmp("postings.idx.parquet"),
-    });
+    // Every file is written as <name>.tmp and renamed once all are complete;
+    // index.json goes last, so a reader never sees a half-built index.
+    const written: string[] = [];
+    const tmp = (name: string) => {
+      written.push(name);
+      return path.join(options.out, `${name}.tmp`);
+    };
+    const postings = writePostings(
+      texts,
+      order,
+      { k: sketchValues, codec, blobCodec, zstdLevel },
+      {
+        bin: tmp("postings.bin"),
+        sketch: sketchValues > 0 ? tmp("postings.sketch.bin") : null,
+        idx: tmp("postings.idx.parquet"),
+      },
+    );
     log(`${postings.trigrams.toLocaleString()} trigrams, ${postings.postings.toLocaleString()} postings`);
 
     // ---- 3. docs
-    await writeDocs(files, layout, texts, order, {
-      spill: path.join(work, "rows.bin"),
-      out: tmp("docs.parquet"),
-      rowGroupSize,
-      pageSize,
-      codec,
-    });
+    const fields = await spillFields(files, layout, texts.length, path.join(work, "rows.bin"));
+    let storeLayout: DocsStoreLayout;
+    try {
+      if (store === "parquet") {
+        await writeParquetDocs(texts, order, fields, {
+          out: tmp("docs.parquet"),
+          rowGroupSize,
+          pageSize,
+          codec,
+          zstdLevel,
+        });
+        storeLayout = { format: "parquet", file: "docs.parquet", footer: { offset: 0, length: 0 } };
+      } else {
+        storeLayout = await writeGranules(texts, order, fields, layout, tmp, {
+          granuleSize,
+          layout: granuleLayout,
+          codec: blobCodec,
+          zstdLevel,
+        });
+      }
+    } finally {
+      fields.close();
+    }
 
     // ---- manifest
-    const sizes = {} as Record<IndexFile, number>;
-    for (const name of [
-      "docs.parquet",
-      "postings.bin",
-      "postings.idx.parquet",
-      "postings.sketch.bin",
-    ] as const) {
-      await rename(tmp(name), path.join(options.out, name));
+    const sizes: Record<string, number> = {};
+    for (const name of written) {
+      await rename(path.join(options.out, `${name}.tmp`), path.join(options.out, name));
       sizes[name] = (await stat(path.join(options.out, name))).size;
+    }
+    if (storeLayout.format === "parquet") {
+      storeLayout.footer = await parquetFooter(path.join(options.out, storeLayout.file));
     }
     const manifest: IndexManifest = {
       format: FORMAT,
@@ -155,7 +223,8 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
       trigrams: postings.trigrams,
       postings: postings.postings,
       files: sizes,
-      docsFooter: await parquetFooter(path.join(options.out, "docs.parquet")),
+      postingsCodec: blobCodec,
+      store: storeLayout,
       sketch: {
         values: sketchValues,
         bytesPerValue: 4,
@@ -178,6 +247,12 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
   } finally {
     await rm(work, { recursive: true, force: true });
   }
+}
+
+function oneOf<T extends string>(name: string, v: T, allowed: readonly T[]): T {
+  if (!allowed.includes(v))
+    throw new Error(`${name} must be one of ${allowed.join(", ")} (got ${JSON.stringify(v)})`);
+  return v;
 }
 
 function positiveInt(name: string, v: number): number {
@@ -220,7 +295,8 @@ export function planColumns(
   return { text, eager: [...new Set(eagerCols)], lazy: [...new Set(lazyCols)] };
 }
 
-function compressorsFor(codec: Codec, level = 9) {
+/** hyparquet-writer compression settings for a Parquet codec. */
+function compressorsFor(codec: Codec, level: number) {
   return codec === "zstd"
     ? {
         codec: "ZSTD" as const,
@@ -232,15 +308,22 @@ function compressorsFor(codec: Codec, level = 9) {
     : { codec: codec === "snappy" ? ("SNAPPY" as const) : ("UNCOMPRESSED" as const), compressors: {} };
 }
 
+/** Compress one blob (posting list, granule). */
+function compressBlob(codec: BlobCodec, level: number, input: Uint8Array): Uint8Array {
+  return codec === "zstd"
+    ? zstdCompressSync(input, { params: { [zc.ZSTD_c_compressionLevel]: level } })
+    : deflateRawSync(input, { level: 9, memLevel: 9 });
+}
+
 // ------------------------------------------------------------------ postings
 
 function writePostings(
   texts: readonly string[],
   order: Uint32Array,
-  k: number,
-  codec: Codec,
-  out: { bin: string; sketch: string; idx: string },
+  opts: { k: number; codec: Codec; blobCodec: BlobCodec; zstdLevel: number },
+  out: { bin: string; sketch: string | null; idx: string },
 ): { trigrams: number; postings: number } {
+  const { k } = opts;
   // Two passes over the documents: count each trigram's postings, then fill one
   // flat array (CSR layout). Docids are visited in order, so lists come out sorted.
   const ids = new Map<string, number>();
@@ -273,7 +356,7 @@ function writePostings(
     sorted.forEach((tri, row) => {
       const id = ids.get(tri)!;
       const list = flat.subarray(start[id]!, start[id + 1]!);
-      const blob = deflateRawSync(encodeDeltaVarint(list), { level: 9, memLevel: 9 });
+      const blob = compressBlob(opts.blobCodec, opts.zstdLevel, encodeDeltaVarint(list));
       writeSync(fd, blob);
       offsets.push(offset);
       offset += blob.length;
@@ -284,7 +367,7 @@ function writePostings(
     closeSync(fd);
   }
   offsets.push(offset);
-  writeFileSyncAll(out.sketch, new Uint8Array(sketch.buffer));
+  if (out.sketch) writeFileSyncAll(out.sketch, new Uint8Array(sketch.buffer));
 
   // The directory: (trigram, byte_offset) + a sentinel row closing the last list.
   // Loaded whole at startup, so it gets delta encodings (sorted strings share
@@ -292,7 +375,7 @@ function writePostings(
   const wide = offset >= 2 ** 31;
   const delta = { encoding: "DELTA_BINARY_PACKED", nullable: false } as const;
   const idx = parquetWriteBuffer({
-    ...compressorsFor(codec, 19),
+    ...compressorsFor(opts.codec, Math.max(opts.zstdLevel, DIRECTORY_ZSTD_LEVEL)),
     columnData: [
       {
         name: "trigram",
@@ -335,27 +418,35 @@ function docsColumn(name: string, data: string[]) {
   return { name, data, type: "STRING", nullable: false, encoding: "PLAIN", statistics: false } as const;
 }
 
-async function writeDocs(
+/** Each source row's packed eager and lazy columns (JSON objects), by input row number. */
+interface Fields {
+  eagerCols: readonly string[];
+  lazyCols: readonly string[];
+  eager(src: number): string;
+  lazy(src: number): string;
+  close(): void;
+}
+
+/**
+ * Pack each input row's eager and lazy columns as JSON into a scratch file, in
+ * input order: docid order is a permutation of it, so it can't be streamed.
+ */
+async function spillFields(
   files: Awaited<ReturnType<typeof openInputs>>["files"],
   layout: ColumnLayout,
-  texts: readonly string[],
-  order: Uint32Array,
-  opts: { spill: string; out: string; rowGroupSize: number; pageSize: number; codec: Codec },
-): Promise<void> {
+  n: number,
+  spillPath: string,
+): Promise<Fields> {
   const eagerCols = layout.eager.slice(1);
   const lazyCols = layout.lazy;
   const packed = [...eagerCols, ...lazyCols];
   const enc = new TextEncoder();
   const dec = new TextDecoder();
-
-  // Pass over the inputs: pack each row's columns as JSON into a scratch file,
-  // in input order (docid order is a permutation of it, so it can't be streamed).
-  const n = texts.length;
   const at = new Float64Array(n);
   const eagerLen = new Uint32Array(n);
   const lazyLen = new Uint32Array(n);
   if (packed.length) {
-    const fd = openSync(opts.spill, "w");
+    const fd = openSync(spillPath, "w");
     let buf = new Uint8Array(1 << 22);
     let used = 0;
     let written = 0;
@@ -391,9 +482,7 @@ async function writeDocs(
       closeSync(fd);
     }
   }
-
-  // Write docs.parquet in docid order, a row group at a time.
-  const spill = packed.length ? openSync(opts.spill, "r") : null;
+  const spill = packed.length ? openSync(spillPath, "r") : null;
   const read = (pos: number, len: number) => {
     if (!len) return "{}";
     const b = new Uint8Array(len);
@@ -404,46 +493,138 @@ async function writeDocs(
     }
     return dec.decode(b);
   };
+  return {
+    eagerCols,
+    lazyCols,
+    eager: (src) => read(at[src]!, eagerLen[src]!),
+    lazy: (src) => read(at[src]! + eagerLen[src]!, lazyLen[src]!),
+    close: () => {
+      if (spill !== null) closeSync(spill);
+    },
+  };
+}
+
+/** docs.parquet in docid order, a row group at a time. */
+async function writeParquetDocs(
+  texts: readonly string[],
+  order: Uint32Array,
+  fields: Fields,
+  opts: { out: string; rowGroupSize: number; pageSize: number; codec: Codec; zstdLevel: number },
+): Promise<void> {
   const writer = fileWriter(opts.out);
   let pw: ParquetWriter | null = null;
-  try {
-    for (let g = 0; g < order.length; g += opts.rowGroupSize) {
-      const ids = order.subarray(g, Math.min(order.length, g + opts.rowGroupSize));
-      const columnData = [
-        docsColumn(
-          DOCS_COLUMNS.text,
-          Array.from(ids, (s) => texts[s]!),
-        ),
-      ];
-      if (eagerCols.length)
-        columnData.push(
-          docsColumn(
-            DOCS_COLUMNS.eager,
-            Array.from(ids, (s) => read(at[s]!, eagerLen[s]!)),
-          ),
-        );
-      if (lazyCols.length) {
-        columnData.push(
-          docsColumn(
-            DOCS_COLUMNS.lazy,
-            Array.from(ids, (s) => read(at[s]! + eagerLen[s]!, lazyLen[s]!)),
-          ),
-        );
-      }
-      pw ??= new ParquetWriter({
-        writer,
-        schema: schemaFromColumnData({ columnData }),
-        ...compressorsFor(opts.codec),
-        statistics: false,
-        offsetIndex: "always",
-        createdBy: TOOL,
-      });
-      await pw.write({ columnData, rowGroupSize: ids.length, pageSize: opts.pageSize });
+  for (let g = 0; g < order.length; g += opts.rowGroupSize) {
+    const ids = order.subarray(g, Math.min(order.length, g + opts.rowGroupSize));
+    const columnData = [
+      docsColumn(
+        DOCS_COLUMNS.text,
+        Array.from(ids, (s) => texts[s]!),
+      ),
+    ];
+    if (fields.eagerCols.length) {
+      columnData.push(docsColumn(DOCS_COLUMNS.eager, Array.from(ids, fields.eager)));
     }
-    await pw!.finish();
-  } finally {
-    if (spill !== null) closeSync(spill);
+    if (fields.lazyCols.length) {
+      columnData.push(docsColumn(DOCS_COLUMNS.lazy, Array.from(ids, fields.lazy)));
+    }
+    pw ??= new ParquetWriter({
+      writer,
+      schema: schemaFromColumnData({ columnData }),
+      ...compressorsFor(opts.codec, opts.zstdLevel),
+      statistics: false,
+      offsetIndex: "always",
+      createdBy: TOOL,
+    });
+    await pw.write({ columnData, rowGroupSize: ids.length, pageSize: opts.pageSize });
   }
+  await pw!.finish();
+}
+
+/** The members of a JSON object's text, without braces ("" for "{}"). */
+function members(json: string): string {
+  return json.slice(1, -1);
+}
+
+/**
+ * Granule stores in docid order. "rows": one store of row objects (text column
+ * first, then eager, then lazy). "columns": a store of texts, and one each of
+ * eager and lazy objects when there are such columns. One docs.idx holds every
+ * granule's offset in every store.
+ */
+async function writeGranules(
+  texts: readonly string[],
+  order: Uint32Array,
+  fields: Fields,
+  layout: ColumnLayout,
+  tmp: (name: string) => string,
+  opts: {
+    granuleSize: number;
+    layout: GranuleLayout;
+    codec: BlobCodec;
+    zstdLevel: number;
+  },
+): Promise<GranuleStoreLayout> {
+  const textKey = JSON.stringify(layout.text);
+  const rowJson = (s: number) => {
+    const parts = [`${textKey}:${JSON.stringify(texts[s]!)}`];
+    if (fields.eagerCols.length) parts.push(members(fields.eager(s)));
+    if (fields.lazyCols.length) parts.push(members(fields.lazy(s)));
+    return `{${parts.filter(Boolean).join(",")}}`;
+  };
+  const value: Partial<Record<GranuleStoreName, (s: number) => string>> =
+    opts.layout === "rows"
+      ? { rows: rowJson }
+      : {
+          text: (s) => JSON.stringify(texts[s]!),
+          ...(fields.eagerCols.length && { eager: fields.eager }),
+          ...(fields.lazyCols.length && { lazy: fields.lazy }),
+        };
+  const granules = Math.ceil(order.length / opts.granuleSize);
+  const enc = new TextEncoder();
+  const stores: GranuleStore[] = [];
+  const offsets: number[][] = [];
+  for (const [name, json] of Object.entries(value) as [GranuleStoreName, (s: number) => string][]) {
+    const granule = (g: number) => {
+      const ids = order.subarray(g * opts.granuleSize, Math.min(order.length, (g + 1) * opts.granuleSize));
+      return enc.encode(`[${Array.from(ids, json).join(",")}]`);
+    };
+    const data = name === "rows" ? "docs.bin" : `docs.${name}.bin`;
+    const offs: number[] = [0];
+    const fd = openSync(tmp(data), "w");
+    let offset = 0;
+    try {
+      for (let g = 0; g < granules; g++) {
+        const blob = await compressBlob(opts.codec, opts.zstdLevel, granule(g));
+        for (let o = 0; o < blob.length;) o += writeSync(fd, blob, o);
+        offset += blob.length;
+        offs.push(offset);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    stores.push({ name, data });
+    offsets.push(offs);
+  }
+  const offsetBytes = offsets.some((o) => o[o.length - 1]! >= 2 ** 32) ? 8 : 4;
+  const index = "docs.idx";
+  const view = new DataView(new ArrayBuffer((granules + 1) * stores.length * offsetBytes));
+  for (let g = 0; g <= granules; g++) {
+    offsets.forEach((offs, i) => {
+      const at = (g * stores.length + i) * offsetBytes;
+      if (offsetBytes === 8) view.setBigUint64(at, BigInt(offs[g]!), true);
+      else view.setUint32(at, offs[g]!, true);
+    });
+  }
+  writeFileSyncAll(tmp(index), new Uint8Array(view.buffer));
+  return {
+    format: "granules",
+    granuleSize: opts.granuleSize,
+    codec: opts.codec,
+    layout: opts.layout,
+    index,
+    offsetBytes,
+    stores,
+  };
 }
 
 /** Location of a Parquet file's footer: metadata + length + magic. */

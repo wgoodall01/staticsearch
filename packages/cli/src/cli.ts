@@ -2,7 +2,15 @@
 // staticsearch: build a search index from Parquet files.
 
 import { parseArgs } from "node:util";
-import { buildIndex, type Codec, DEFAULTS } from "./build.ts";
+import {
+  BLOB_CODECS,
+  type BuildOptions,
+  buildIndex,
+  CODECS,
+  DEFAULTS,
+  GRANULE_LAYOUTS,
+  STORE_FORMATS,
+} from "./build.ts";
 
 declare const STATICSEARCH_VERSION: string;
 const version = typeof STATICSEARCH_VERSION === "string" ? STATICSEARCH_VERSION : "dev";
@@ -27,12 +35,25 @@ Columns:
                              results. Default: every other column.
   -x, --exclude <cols>       Comma-separated columns to leave out of the index.
 
-Layout:
-      --row-group-size <n>   Rows per docs.parquet row group (default ${DEFAULTS.rowGroupSize}).
-      --page-size <bytes>    Target docs.parquet page size, uncompressed
+Document store:
+      --store <format>       parquet | granules (default ${DEFAULTS.store}).
+      --row-group-size <n>   parquet: rows per row group (default ${DEFAULTS.rowGroupSize}).
+      --page-size <bytes>    parquet: target page size, uncompressed
                              (default ${DEFAULTS.pageSize}).
-      --codec <codec>        zstd | snappy | uncompressed (default ${DEFAULTS.codec}).
-      --sketch-values <n>    Hashes per posting-list sketch (default ${DEFAULTS.sketchValues}).
+      --granule-size <n>     granules: documents per granule (default ${DEFAULTS.granuleSize}).
+      --granule-layout <l>   granules: rows (whole documents together) | columns
+                             (text, eager, lazy apart) (default ${DEFAULTS.granuleLayout}).
+
+Compression:
+      --codec <codec>        Parquet files: zstd | snappy | uncompressed
+                             (default ${DEFAULTS.codec}).
+      --blob-codec <codec>   Posting lists and granules: deflate-raw | zstd
+                             (default ${DEFAULTS.blobCodec}).
+      --zstd-level <n>       zstd level, 1-22, wherever zstd is used (default ${DEFAULTS.zstdLevel}).
+
+Planner:
+      --sketch-values <n>    Hashes per posting-list sketch; 0 for none
+                             (default ${DEFAULTS.sketchValues}).
 
 Other:
   -q, --quiet                Print nothing but errors.
@@ -49,12 +70,32 @@ function list(v: string | undefined): string[] | undefined {
         .filter(Boolean);
 }
 
-function int(name: string, v: string | undefined): number | undefined {
+function int(
+  name: string,
+  v: string | undefined,
+  min = 1,
+  max = Number.MAX_SAFE_INTEGER,
+): number | undefined {
   if (v === undefined) return undefined;
   const n = Number(v);
-  if (!Number.isInteger(n) || n <= 0)
-    throw new UsageError(`--${name} must be a positive integer (got ${JSON.stringify(v)})`);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    const range =
+      max === Number.MAX_SAFE_INTEGER
+        ? min === 1
+          ? "a positive integer"
+          : `an integer ≥ ${min}`
+        : `an integer from ${min} to ${max}`;
+    throw new UsageError(`--${name} must be ${range} (got ${JSON.stringify(v)})`);
+  }
   return n;
+}
+
+function choice<T extends string>(name: string, v: string | undefined, allowed: readonly T[]): T | undefined {
+  if (v === undefined) return undefined;
+  if (!(allowed as readonly string[]).includes(v)) {
+    throw new UsageError(`--${name} must be ${allowed.join(", ")} (got ${JSON.stringify(v)})`);
+  }
+  return v as T;
 }
 
 class UsageError extends Error {}
@@ -88,12 +129,12 @@ async function main(argv: string[]): Promise<number> {
     if (!positionals.length) throw new UsageError("no input files given");
     if (!v.out) throw new UsageError("--out is required");
     if (!v.text) throw new UsageError("--text is required");
-    const codec = v.codec as Codec | undefined;
-    if (codec !== undefined && !["zstd", "snappy", "uncompressed"].includes(codec)) {
-      throw new UsageError(`--codec must be zstd, snappy or uncompressed (got ${JSON.stringify(codec)})`);
-    }
     const log = v.quiet ? undefined : (m: string) => console.error(m);
-    const opts = {
+    const codec = choice("codec", v.codec, CODECS);
+    const blobCodec = choice("blob-codec", v["blob-codec"], BLOB_CODECS);
+    const store = choice("store", v.store, STORE_FORMATS);
+    const granuleLayout = choice("granule-layout", v["granule-layout"], GRANULE_LAYOUTS);
+    const opts: BuildOptions = {
       inputs: positionals,
       out: v.out,
       text: v.text,
@@ -102,8 +143,15 @@ async function main(argv: string[]): Promise<number> {
       ...(v.exclude !== undefined && { exclude: list(v.exclude)! }),
       ...(v["row-group-size"] !== undefined && { rowGroupSize: int("row-group-size", v["row-group-size"])! }),
       ...(v["page-size"] !== undefined && { pageSize: int("page-size", v["page-size"])! }),
-      ...(v["sketch-values"] !== undefined && { sketchValues: int("sketch-values", v["sketch-values"])! }),
+      ...(v["granule-size"] !== undefined && { granuleSize: int("granule-size", v["granule-size"])! }),
+      ...(v["sketch-values"] !== undefined && {
+        sketchValues: int("sketch-values", v["sketch-values"], 0, 64)!,
+      }),
+      ...(v["zstd-level"] !== undefined && { zstdLevel: int("zstd-level", v["zstd-level"], 1, 22)! }),
       ...(codec !== undefined && { codec }),
+      ...(blobCodec !== undefined && { blobCodec }),
+      ...(store !== undefined && { store }),
+      ...(granuleLayout !== undefined && { granuleLayout }),
       ...(log && { log }),
     };
     const m = await buildIndex(opts);
@@ -134,7 +182,12 @@ function parse(argv: string[]) {
       exclude: { type: "string", short: "x" },
       "row-group-size": { type: "string" },
       "page-size": { type: "string" },
+      store: { type: "string" },
+      "granule-size": { type: "string" },
+      "granule-layout": { type: "string" },
       codec: { type: "string" },
+      "blob-codec": { type: "string" },
+      "zstd-level": { type: "string" },
       "sketch-values": { type: "string" },
       quiet: { type: "boolean", short: "q" },
       help: { type: "boolean", short: "h" },

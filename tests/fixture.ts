@@ -31,6 +31,31 @@ export const BUILD_ARGS = [
   "--page-size",
   "4096",
 ];
+
+/**
+ * More indexes of the same records, built with BUILD_ARGS plus these options:
+ * every other document store, codec and sketch setting. Each must return the
+ * same results as the default index. Odd granule sizes make granules straddle
+ * the .idx read chunks.
+ */
+export const VARIANTS: Record<string, string[]> = {
+  "granules-rows": ["--store", "granules", "--granule-size", "64"],
+  "granules-columns-zstd": [
+    "--store",
+    "granules",
+    "--granule-layout",
+    "columns",
+    "--granule-size",
+    "50",
+    "--blob-codec",
+    "zstd",
+    "--zstd-level",
+    "19",
+  ],
+  "no-sketches": ["--sketch-values", "0"],
+  "sketch-4-snappy-zstd": ["--sketch-values", "4", "--codec", "snappy", "--blob-codec", "zstd"],
+};
+
 export const EAGER_COLUMNS = ["name", "city", "state"];
 export const LAZY_COLUMNS = ["id", "revenue", "score", "active", "founded"];
 

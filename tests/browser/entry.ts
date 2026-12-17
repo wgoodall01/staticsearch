@@ -22,7 +22,12 @@ const getChunk: GetChunk = async ({ subpath, range }) => {
   return new Uint8Array(await res.arrayBuffer());
 };
 
-const env: Env = { indexUrl: `${origin}/index/`, noRangeUrl: `${origin}/norange/`, getChunk };
+const env: Env = {
+  indexUrl: `${origin}/index/`,
+  variantsUrl: `${origin}/variants/`,
+  noRangeUrl: `${origin}/norange/`,
+  getChunk,
+};
 const results: Outcome[] = [];
 for (const c of cases) {
   const t0 = performance.now();

@@ -31,7 +31,11 @@ const html = `<!doctype html>
 <script type="module" src="/tests.js"></script>`;
 
 const server = await startServer(
-  { index: path.join(root, "tests/.fixture/index"), web: path.join(root, "packages/web/dist") },
+  {
+    index: path.join(root, "tests/.fixture/index"),
+    variants: path.join(root, "tests/.fixture/variants"),
+    web: path.join(root, "packages/web/dist"),
+  },
   { "/": html, "/tests.js": bundle },
 );
 const channel = process.env["PW_CHANNEL"];

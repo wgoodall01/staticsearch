@@ -3,13 +3,14 @@
 //
 //   tests/.fixture/data/part-N.parquet   the 10,000 records, in FILES parts
 //   tests/.fixture/index/                the index built from them
+//   tests/.fixture/variants/<name>/      the same, with other layouts (VARIANTS)
 
 import { spawnSync } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { BUILD_ARGS, FILES, generate } from "./fixture.ts";
+import { BUILD_ARGS, FILES, generate, VARIANTS } from "./fixture.ts";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 export const FIXTURE_DIR = path.join(root, ".fixture");
@@ -41,15 +42,19 @@ for (let f = 0; f < FILES; f++) {
 }
 
 const cli = path.join(root, "..", "packages", "cli", "dist", "cli.js");
-const res = spawnSync(
-  process.execPath,
-  [cli, path.join(dataDir, "*.parquet"), "--out", INDEX_DIR, "--quiet", ...BUILD_ARGS],
-  { stdio: "inherit" },
-);
-if (res.status !== 0) {
-  console.error(`staticsearch CLI failed (exit ${res.status})`);
-  process.exit(1);
+function build(out: string, args: readonly string[]): void {
+  const res = spawnSync(
+    process.execPath,
+    [cli, path.join(dataDir, "*.parquet"), "--out", out, "--quiet", ...BUILD_ARGS, ...args],
+    { stdio: "inherit" },
+  );
+  if (res.status !== 0) {
+    console.error(`staticsearch CLI failed (exit ${res.status}) building ${out}`);
+    process.exit(1);
+  }
 }
+build(INDEX_DIR, []);
+for (const [name, args] of Object.entries(VARIANTS)) build(path.join(FIXTURE_DIR, "variants", name), args);
 console.log(
-  `fixture: ${records.length} records in ${FILES} files → ${path.relative(process.cwd(), INDEX_DIR)}/`,
+  `fixture: ${records.length} records in ${FILES} files → ${path.relative(process.cwd(), INDEX_DIR)}/ (+ ${Object.keys(VARIANTS).length} variants)`,
 );

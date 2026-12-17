@@ -79,6 +79,16 @@ export const cliCases: Case[] = [
         /positive integer/,
         "bad size",
       );
+      for (const [flag, value, why] of [
+        ["--store", "sqlite", /--store must be parquet, granules/],
+        ["--granule-layout", "diagonal", /--granule-layout must be rows, columns/],
+        ["--blob-codec", "brotli", /--blob-codec must be deflate-raw, zstd/],
+        ["--zstd-level", "23", /--zstd-level must be an integer from 1 to 22/],
+        ["--sketch-values", "65", /--sketch-values must be an integer from 0 to 64/],
+        ["--granule-size", "0", /--granule-size must be a positive integer/],
+      ] as const) {
+        expectFailure(await cli("a.parquet", "-o", "x", "-t", "n", flag, value), 2, why, `bad ${flag}`);
+      }
     },
   },
   {

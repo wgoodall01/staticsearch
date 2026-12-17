@@ -1,5 +1,15 @@
 {
   "$schema": "./node_modules/oxfmt/configuration_schema.json",
   "printWidth": 110,
-  "ignorePatterns": ["**/dist", "tests/.fixture", "examples/*/", "**/*.md", "examples/*.html"]
+  "ignorePatterns": [
+    "**/dist",
+    "tests/.fixture",
+    "examples/*/",
+    "**/*.md",
+    "examples/*.html",
+    "bench/.results",
+    "bench/.indexes",
+    "bench/RESULTS.md",
+    "bench/CHROME.md"
+  ]
 }

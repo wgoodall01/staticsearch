@@ -2,7 +2,12 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "types": ["bun", "node"]
+    "types": ["bun", "node"],
+    "paths": {
+      "@staticsearch/web": ["./packages/web/src/index.ts"],
+      "@staticsearch/web/format": ["./packages/web/src/format.ts"],
+      "@staticsearch/cli": ["./packages/cli/src/index.ts"]
+    }
   },
-  "include": ["packages/*/src", "packages/*/build.ts", "tests", "examples/*.ts"]
+  "include": ["packages/*/src", "packages/*/build.ts", "tests", "examples/*.ts", "bench"]
 }

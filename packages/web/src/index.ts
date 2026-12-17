@@ -20,12 +20,13 @@ import {
   type MatchKind,
   type MatchTier,
 } from "./format.ts";
-import { type GetChunk, type Pool, poolFor, poolStats } from "./pool.ts";
+import type { GetChunk } from "./chunks.ts";
+import { type Pool, poolFor, poolStats } from "./pool.ts";
 import type { FetchStats, QueryPlan, QueryReply, WireHit } from "./protocol.ts";
 
 export type { ColumnLayout, IndexManifest, MatchKind, MatchTier } from "./format.ts";
 export { MATCH_KINDS, MIN_TERM_LENGTH, normalize } from "./format.ts";
-export type { ChunkRequest, GetChunk } from "./pool.ts";
+export { type ChunkRequest, fetchChunks, type GetChunk } from "./chunks.ts";
 export type { FetchStats, PlannedList, QueryPlan } from "./protocol.ts";
 
 /** A row of the source data: column name → value (JSON-compatible). */
@@ -40,12 +41,19 @@ interface CommonOptions {
   workerUrl?: string | URL;
 }
 
-/** Read the index over HTTP: files live under `baseUrl` (a directory URL). */
+/**
+ * Read the index over HTTP: files live under `baseUrl` (a directory URL).
+ * Equivalent to `{ getChunk: fetchChunks(baseUrl) }`, except that the worker
+ * fetches directly instead of asking the main thread.
+ */
 export interface UrlOptions extends CommonOptions {
   baseUrl: string | URL;
 }
 
-/** Read the index through your own function (local files, a custom transport, ...). */
+/**
+ * Read the index through your own function: local files, another transport, or
+ * {@link fetchChunks} wrapped to add headers, logging or caching.
+ */
 export interface ChunkOptions extends CommonOptions {
   getChunk: GetChunk;
 }

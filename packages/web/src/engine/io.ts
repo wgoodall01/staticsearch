@@ -1,6 +1,7 @@
-// Byte I/O for the engine: where bytes come from (HTTP range requests, or the
-// caller's getChunk over RPC), how they're cached, and how they're counted.
+// Byte I/O for the engine: reading index files through a GetChunk, caching
+// what was read, and counting it.
 
+import { asBytes, type GetChunk } from "../chunks.ts";
 import type { FetchStats } from "../protocol.ts";
 
 /** Counts the requests and bytes one operation caused, by kind of data. */
@@ -9,11 +10,12 @@ export class Meter {
   bytes = 0;
   readonly byKind: Record<string, { requests: number; bytes: number }> = {};
 
-  add(kind: string, bytes: number): void {
-    this.requests++;
+  /** Count `bytes` of `kind`, fetched in `requests` requests (0 when they rode along on another read's). */
+  add(kind: string, bytes: number, requests = 1): void {
+    this.requests += requests;
     this.bytes += bytes;
     const k = (this.byKind[kind] ??= { requests: 0, bytes: 0 });
-    k.requests++;
+    k.requests += requests;
     k.bytes += bytes;
   }
 
@@ -47,65 +49,42 @@ export function newCtx(): Ctx {
   return { meter: new Meter(), cancel: new CancelToken() };
 }
 
-/**
- * Where the index's bytes come from. `lo` is inclusive, `hi` exclusive; both
- * omitted means the whole file.
- */
-export interface ChunkSource {
-  read(subpath: string, lo?: number, hi?: number): Promise<Uint8Array>;
-}
-
-/** Fetches files under a base URL, with HTTP Range requests for byte ranges. */
-export class HttpSource implements ChunkSource {
-  readonly base: string;
-  constructor(baseUrl: string) {
-    this.base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  }
-
-  async read(subpath: string, lo?: number, hi?: number): Promise<Uint8Array> {
-    const url = new URL(subpath, this.base).href;
-    const ranged = lo !== undefined || hi !== undefined;
-    const headers: Record<string, string> = {};
-    if (ranged) headers["Range"] = `bytes=${lo ?? 0}-${hi === undefined ? "" : hi - 1}`;
-    const res = await fetch(url, { headers });
-    if (!res.ok) throw new Error(`staticsearch: GET ${url} failed: HTTP ${res.status}`);
-    if (ranged && res.status !== 206) {
-      // A server that ignores Range would send the whole file, which for docs.parquet
-      // is the entire dataset: refuse rather than download it.
-      await res.body?.cancel();
-      throw new Error(
-        `staticsearch: ${url} must be served with HTTP Range support (expected 206, got ${res.status})`,
-      );
-    }
-    return new Uint8Array(await res.arrayBuffer());
-  }
-}
-
-/** Inflate one deflate-raw stream with the platform's DecompressionStream. */
-export async function inflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
-  const stream = new Blob([bytes as Uint8Array<ArrayBuffer>])
-    .stream()
-    .pipeThrough(new DecompressionStream("deflate-raw"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
 interface Span {
   lo: number;
   hi: number;
   bytes: Promise<Uint8Array>;
 }
 
+interface PendingRead {
+  lo: number;
+  hi: number;
+  ctx: Ctx;
+  kind: string;
+  resolve(b: Uint8Array): void;
+  reject(e: unknown): void;
+}
+
+/**
+ * Reads of one file issued together are merged when the gap between them is at
+ * most this many bytes: fetching a small gap costs less than another request's
+ * headers (see bench/README.md).
+ */
+export const COALESCE_GAP = 1024;
+
 /**
  * One file of the index, read by byte range through a cache: a slice contained
- * in any range fetched before (or in flight) is answered from memory. Bytes are
- * charged to the meter of the operation that actually fetched them, so data a
- * prefetch already loaded costs a later query nothing.
+ * in any range fetched before (or in flight) is answered from memory. Reads
+ * issued in the same task are batched: sorted, and merged into one request
+ * when close together (COALESCE_GAP). Bytes are charged to the meter of the
+ * operation that fetched them, so data a prefetch already loaded costs a later
+ * query nothing.
  */
 export class RangeFile {
   private spans: Span[] = [];
+  private pending: PendingRead[] = [];
 
   constructor(
-    private readonly source: ChunkSource,
+    private readonly getChunk: GetChunk,
     readonly subpath: string,
     readonly size: number,
   ) {}
@@ -121,20 +100,59 @@ export class RangeFile {
       const s = this.spans[i]!;
       if (lo >= s.lo && hi <= s.hi) return s.bytes.then((b) => b.subarray(lo - s.lo, hi - s.lo));
     }
-    const bytes = this.source.read(this.subpath, lo, hi).then((b) => {
-      if (b.byteLength !== hi - lo) {
-        throw new Error(`${this.subpath}: asked for ${hi - lo} bytes at ${lo}, got ${b.byteLength}`);
-      }
-      ctx.meter.add(kind, b.byteLength);
-      return b;
+    return new Promise((resolve, reject) => {
+      // Flush after the current task: by then every read this step of the
+      // operation issues (across its promise continuations) is queued.
+      if (!this.pending.length) setTimeout(() => this.flush(), 0);
+      this.pending.push({ lo, hi, ctx, kind, resolve, reject });
     });
+  }
+
+  private flush(): void {
+    const reads = this.pending.sort((a, b) => a.lo - b.lo || b.hi - a.hi);
+    this.pending = [];
+    for (let i = 0; i < reads.length;) {
+      const first = reads[i]!;
+      let hi = first.hi;
+      let j = i + 1;
+      while (j < reads.length && reads[j]!.lo <= hi + COALESCE_GAP) hi = Math.max(hi, reads[j++]!.hi);
+      this.fetch(first.lo, hi, reads.slice(i, j));
+      i = j;
+    }
+  }
+
+  /**
+   * One request for [lo, hi), answering `reads`. It's charged when issued (so a
+   * speculative read still in flight when its operation reports is counted): each
+   * read pays for the bytes it adds beyond those before it (reads are sorted by
+   * start), the first also for the request and the gaps.
+   */
+  private fetch(lo: number, hi: number, reads: PendingRead[]): void {
+    let covered = reads[0]!.hi;
+    const adds = reads.map((r, i) => {
+      if (i === 0) return 0;
+      const n = Math.max(0, r.hi - Math.max(r.lo, covered));
+      covered = Math.max(covered, r.hi);
+      return n;
+    });
+    const others = adds.reduce((x, y) => x + y, 0);
+    reads.forEach((r, i) => r.ctx.meter.add(r.kind, i === 0 ? hi - lo - others : adds[i]!, i === 0 ? 1 : 0));
+    const bytes = Promise.resolve()
+      .then(() => this.getChunk({ subpath: this.subpath, range: { lo, hi } }))
+      .then((data) => {
+        const b = asBytes(data);
+        if (b.byteLength !== hi - lo) {
+          throw new Error(`${this.subpath}: asked for ${hi - lo} bytes at ${lo}, got ${b.byteLength}`);
+        }
+        return b;
+      });
     const span = { lo, hi, bytes };
     this.spans.push(span);
     // Never cache a failure: the next read retries.
     bytes.catch(() => {
       this.spans = this.spans.filter((s) => s !== span);
     });
-    return bytes;
+    for (const r of reads) bytes.then((b) => r.resolve(b.subarray(r.lo - lo, r.hi - lo)), r.reject);
   }
 }
 

@@ -10,6 +10,7 @@ import { startServer, type TestServer } from "./server.ts";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 export const INDEX_DIR = path.join(root, ".fixture", "index");
+export const VARIANTS_DIR = path.join(root, ".fixture", "variants");
 
 /** A getChunk over local files: the fixture index, or another directory. */
 export const fsGetChunk = async ({ subpath, range }: Parameters<GetChunk>[0], dir = INDEX_DIR) => {
@@ -31,9 +32,10 @@ export const fsGetChunk = async ({ subpath, range }: Parameters<GetChunk>[0], di
 };
 
 export async function localEnv(gc?: () => Promise<void>): Promise<{ env: Env; server: TestServer }> {
-  const server = await startServer({ index: INDEX_DIR });
+  const server = await startServer({ index: INDEX_DIR, variants: VARIANTS_DIR });
   const env: Env = {
     indexUrl: `${server.url}/index/`,
+    variantsUrl: `${server.url}/variants/`,
     noRangeUrl: `${server.url}/norange/`,
     getChunk: fsGetChunk,
     ...(gc && { gc }),

@@ -4,43 +4,58 @@
  * builder tokenizes and hashes documents with these functions, and the engine
  * tokenizes queries and checks names with the same ones.
  *
- * An index is a directory (a URL prefix, once deployed) with five files:
+ * An index is a directory (a URL prefix, once deployed):
  *
- *   index.json            {@link IndexManifest}: counts, file sizes, columns,
- *                         sketch parameters, build info.
+ *   index.json            {@link IndexManifest}: counts, file sizes, codecs,
+ *                         columns, sketch parameters, build info.
  *   postings.idx.parquet  (trigram STRING, byte_offset INT32|INT64), sorted by
  *                         trigram, plus a final sentinel row (trigram NULL,
  *                         byte_offset = size of postings.bin). Row N's posting
  *                         list is postings.bin bytes [offset N, offset N+1).
  *   postings.bin          every posting list, concatenated. Each list is its own
- *                         deflate-raw stream of delta-varint docids.
+ *                         compressed stream ({@link IndexManifest.postingsCodec})
+ *                         of delta-varint docids.
  *   postings.sketch.bin   fixed stride: row N's bottom-k sketch, the k smallest
  *                         fmix32(docid) hashes of its list (uint32 LE, ascending,
- *                         padded with 0xFFFFFFFF).
- *   docs.parquet          one row per document, row number == docid: the indexed
- *                         text, plus the other columns packed as JSON. Small pages
- *                         and an offset index, so reading a row costs one page.
+ *                         padded with 0xFFFFFFFF). Absent when k = 0.
+ *   documents             one of two stores ({@link IndexManifest.store}):
+ *     docs.parquet        row number == docid: the indexed text, plus the other
+ *                         columns packed as JSON. Small pages and an offset
+ *                         index, so reading a row costs one page.
+ *     docs[.S].bin        granules: docids [g·n, (g+1)·n) as one compressed JSON
+ *     docs.idx            array per store S; docs.idx has every granule's byte
+ *                         offset in every store (uint LE, one more row than
+ *                         there are granules).
  */
 
-/** Version tag written to and checked in index.json. */
-export const FORMAT = "staticsearch/1";
+/**
+ * Version tag written to and checked in index.json. staticsearch/2 added the
+ * docs store, blob codec and optional sketches to the manifest.
+ */
+export const FORMAT = "staticsearch/2";
 
 /** Shortest term (in code points) that has trigrams, so can use the index. */
 export const MIN_TERM_LENGTH = 3;
 
+/** Compression of the blobs the index stores itself: posting lists, granules. */
+export type BlobCodec = "deflate-raw" | "zstd";
+export const BLOB_CODECS: readonly BlobCodec[] = ["deflate-raw", "zstd"];
+
 /** The contents of `index.json`. */
 export interface IndexManifest {
   format: typeof FORMAT;
-  /** Number of documents (= rows of docs.parquet). */
+  /** Number of documents. */
   docs: number;
   /** Number of distinct trigrams (= posting lists). */
   trigrams: number;
   /** Total number of postings over all lists. */
   postings: number;
   /** Size in bytes of every file of the index, by path relative to the prefix. */
-  files: Record<IndexFile, number>;
-  /** Where docs.parquet's footer (metadata + 8-byte trailer) starts and its length. */
-  docsFooter: { offset: number; length: number };
+  files: Record<string, number>;
+  /** Compression of each posting list in postings.bin. */
+  postingsCodec: BlobCodec;
+  /** Where documents are stored. */
+  store: DocsStoreLayout;
   sketch: SketchParams;
   tokenizer: {
     normalize: string;
@@ -56,17 +71,49 @@ export interface IndexManifest {
   };
 }
 
-export type IndexFile = "docs.parquet" | "postings.bin" | "postings.idx.parquet" | "postings.sketch.bin";
+export type DocsStoreLayout = ParquetStoreLayout | GranuleStoreLayout;
 
-export const INDEX_FILES: readonly IndexFile[] = [
-  "docs.parquet",
-  "postings.bin",
-  "postings.idx.parquet",
-  "postings.sketch.bin",
-];
+/** Documents in docs.parquet: columns `text`, `eager` (JSON), `lazy` (JSON). */
+export interface ParquetStoreLayout {
+  format: "parquet";
+  file: "docs.parquet";
+  /** Where the footer (metadata + 8-byte trailer) starts, and its length. */
+  footer: { offset: number; length: number };
+}
+
+/**
+ * Documents in granules of `granuleSize` consecutive docids, each one compressed
+ * JSON array. `layout` "rows" keeps whole documents together (one store, "rows":
+ * an array of row objects); "columns" splits them into stores "text" (array of
+ * strings), "eager" and "lazy" (arrays of objects), so verifying a candidate
+ * reads only texts.
+ */
+export interface GranuleStoreLayout {
+  format: "granules";
+  granuleSize: number;
+  codec: BlobCodec;
+  layout: "rows" | "columns";
+  /**
+   * Granule offsets, shared by the stores: row g holds granule g's byte offset in
+   * each store's data file, in `stores` order, as `offsetBytes`-wide unsigned LE
+   * integers; one more row than there are granules. One read finds a granule in
+   * every store.
+   */
+  index: string;
+  offsetBytes: 4 | 8;
+  stores: GranuleStore[];
+}
+
+export type GranuleStoreName = "rows" | "text" | "eager" | "lazy";
+
+export interface GranuleStore {
+  name: GranuleStoreName;
+  /** The granules, concatenated. */
+  data: string;
+}
 
 export interface SketchParams {
-  /** Hashes per sketch (k). */
+  /** Hashes per sketch (k). 0: no sketches (the planner fetches only each term's rarest list). */
   values: number;
   bytesPerValue: 4;
   /** Bytes per sketch: row N's sketch is bytes [N·stride, (N+1)·stride). */
@@ -77,8 +124,8 @@ export interface SketchParams {
 }
 
 /**
- * Which source columns a search returns, and where docs.parquet stores them.
- * Source column names are the input's; docs.parquet has fixed column names.
+ * Which source columns a search returns. Source column names are the input's;
+ * the stores have fixed column names.
  */
 export interface ColumnLayout {
   /** The indexed (searchable) source column. Stored as the STRING column `text`. */
@@ -265,7 +312,7 @@ export function toJsonValue(v: unknown): unknown {
   }
   if (typeof v === "number") return Number.isFinite(v) ? v : null;
   if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString();
-  if (v instanceof Uint8Array) return base64(v);
+  if (v instanceof Uint8Array) return toBase64(v);
   if (Array.isArray(v)) return v.map(toJsonValue);
   if (typeof v === "object") {
     const out: Record<string, unknown> = {};
@@ -275,7 +322,8 @@ export function toJsonValue(v: unknown): unknown {
   return v;
 }
 
-function base64(bytes: Uint8Array): string {
+/** Standard base64 of bytes (both platforms: no Buffer). */
+export function toBase64(bytes: Uint8Array): string {
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(s);
