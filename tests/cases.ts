@@ -2,7 +2,7 @@
 // supplies an Env and registers these with its own test framework.
 
 import { fetchChunks, type GetChunk, Index, type Result, workerStats } from "@staticsearch/web";
-import { FILES, generate, RECORDS, VARIANTS } from "./fixture.ts";
+import { FILES, generate, RECORDS, STORED_COLUMNS, VARIANTS } from "./fixture.ts";
 import { expectedRow, Reference } from "./reference.ts";
 
 export interface Env {
@@ -143,23 +143,22 @@ function idOf(r: Result): number {
 }
 
 async function check(index: Index, query: string, limit: number, label: string): Promise<void> {
-  const rs = index.query({ query, limit });
-  const [eager, complete, more] = await Promise.all([rs.eager, rs.complete, rs.more]);
+  const { results, more } = await index.query({ query, limit });
   const want = reference.search(query);
   eq(
-    summarize(complete),
+    summarize(results),
     want.slice(0, limit),
     `${label}: results for ${JSON.stringify(query)} (limit ${limit})`,
-  );
-  eq(
-    eager.map((r) => r.text),
-    want.slice(0, limit).map((r) => r.text),
-    `${label}: eager texts for ${JSON.stringify(query)}`,
   );
   eq(more, want.length > limit, `${label}: more for ${JSON.stringify(query)}`);
 }
 
 // ------------------------------------------------------------------ cases
+
+/** A numeric CLI option's value in `args`, or `otherwise`. */
+function flagValue(args: readonly string[], flag: string, otherwise: number): number {
+  return args.includes(flag) ? Number(args[args.indexOf(flag) + 1]) : otherwise;
+}
 
 export const cases: Case[] = [
   {
@@ -171,15 +170,7 @@ export const cases: Case[] = [
       eq(m.docs, reference.docs.length, "document count (rows with empty text are skipped)");
       eq(m.build.skippedRows, RECORDS - reference.docs.length, "skipped rows");
       eq(m.build.inputs, FILES, "input files");
-      eq(
-        m.columns,
-        {
-          text: "name",
-          eager: ["name", "city", "state"],
-          lazy: ["id", "revenue", "score", "active", "founded"],
-        },
-        "columns",
-      );
+      eq(m.columns, { text: "name", stored: STORED_COLUMNS }, "columns");
       ok(
         Object.values(m.files).every((n) => n > 0),
         "file sizes",
@@ -201,25 +192,12 @@ export const cases: Case[] = [
     async run(env) {
       const index = new Index({ baseUrl: `${env.variantsUrl}${name}/` });
       const m = await index.info();
-      const store = args.includes("granules") ? "granules" : "parquet";
-      eq(m.store.format, store, "docs store");
-      eq(
-        m.sketch.values,
-        args.includes("--sketch-values") ? Number(args[args.indexOf("--sketch-values") + 1]) : 8,
-        "sketch values",
-      );
-      eq(
-        m.postingsCodec,
-        args.includes("--blob-codec") ? args[args.indexOf("--blob-codec") + 1] : "deflate-raw",
-        "postings codec",
-      );
+      eq(m.store.granuleSize, flagValue(args, "--granule-size", 32), "granule size");
+      eq(m.sketch.values, flagValue(args, "--sketch-values", 8), "sketch values");
       for (const q of QUERIES) await check(index, q, 20, name);
       for (const q of randomQueries(30)) await check(index, q, 10, `${name} random`);
-      // Lazy columns read separately from the eager ones, for docids already shown.
-      const rs = index.query({ query: "red", limit: 30 });
-      const complete = await rs.complete;
-      for (const r of complete)
-        eq(r.row, expectedRow(byId.get(idOf(r))!, true), `${name}: row of ${idOf(r)}`);
+      const { results } = await index.query({ query: "red", limit: 30 });
+      for (const r of results) eq(r.row, expectedRow(byId.get(idOf(r))!), `${name}: row of ${idOf(r)}`);
       await index.clear();
     },
   })),
@@ -237,47 +215,18 @@ export const cases: Case[] = [
     },
   },
   {
-    name: "eager rows first, then complete rows",
+    name: "results carry whole rows",
     async run(env) {
       const index = new Index({ baseUrl: env.indexUrl });
-      const rs = index.query({ query: "red cross", limit: 15 });
-      const eager = await rs.eager;
-      ok(eager.length > 0, "some results");
-      for (const r of eager) {
-        eq(r.complete, false, "eager results are incomplete");
-        eq(r.row, expectedRow(byId.get(idOfEager(r))!, false), `eager row of ${r.text}`);
-      }
-      const complete = await rs.complete;
-      eq(
-        complete.map((r) => r.docid),
-        eager.map((r) => r.docid),
-        "same results",
-      );
-      for (const r of complete) {
-        eq(r.complete, true, "complete");
-        eq(r.row, expectedRow(byId.get(idOf(r))!, true), `complete row of ${r.text}`);
+      const { results, stats } = await index.query({ query: "red cross", limit: 15 });
+      ok(results.length > 0, "some results");
+      for (const r of results) {
+        eq(Object.keys(r.row), STORED_COLUMNS, `columns of ${r.text}, in order`);
+        eq(r.row, expectedRow(byId.get(idOf(r))!), `row of ${r.text}`);
         eq(r.match, ["phrase", "phrase-start", "word-starts", "substring"][r.tier], "match name");
       }
-      const stats = await rs.stats;
-      ok(stats.lazy.bytes > 0, "lazy columns were fetched separately");
-      ok(stats.bytes >= stats.lazy.bytes, "totals include lazy");
-      ok(stats.ms.complete >= stats.ms.eager, "timings");
-      ok(stats.plan.candidates >= complete.length, "plan candidates");
-      await index.clear();
-    },
-  },
-  {
-    name: "lazy: false loads every column at once",
-    async run(env) {
-      const index = new Index({ baseUrl: env.indexUrl });
-      const rs = index.query({ query: "habitat", limit: 10, lazy: false });
-      const eager = await rs.eager;
-      ok(eager.length > 0, "some results");
-      for (const r of eager) {
-        eq(r.complete, true, "complete");
-        eq(r.row, expectedRow(byId.get(idOf(r))!, true), "full row");
-      }
-      eq((await rs.stats).lazy.bytes, 0, "no separate lazy step");
+      ok(stats.ms >= 0, "timing");
+      ok(stats.plan.candidates >= results.length, "plan candidates");
       await index.clear();
     },
   },
@@ -299,7 +248,8 @@ export const cases: Case[] = [
         "postings.idx.parquet",
         "postings.bin",
         "postings.sketch.bin",
-        "docs.parquet",
+        "docs.idx",
+        "docs.bin",
       ]) {
         ok(files.has(f), `read ${f}`);
       }
@@ -324,9 +274,7 @@ export const cases: Case[] = [
       });
       for (const q of ["red cross", "zen"]) await check(index, q, 20, "fetchChunks");
       ok(bytes > 0, "bytes counted");
-      const rs = index.query({ query: "habitat" });
-      await rs.complete;
-      const s = await rs.stats;
+      const { stats: s } = await index.query({ query: "habitat" });
       ok(s.bytes > 0, "stats count bytes read through getChunk");
       await index.clear();
       await rejects(
@@ -357,7 +305,7 @@ export const cases: Case[] = [
     name: "prefetch fetches ahead, and only once",
     async run(env) {
       const cold = new Index({ baseUrl: env.indexUrl });
-      const coldStats = await cold.query({ query: "salvation army" }).stats;
+      const coldStats = (await cold.query({ query: "salvation army" })).stats;
       await cold.clear();
 
       const index = new Index({ baseUrl: env.indexUrl });
@@ -376,10 +324,10 @@ export const cases: Case[] = [
       ok(prefetched > 0, "prefetch fetched something");
       eq((await index.prefetch({ query: "salvation army" })).bytes, 0, "a repeated prefetch is free");
       eq((await index.prefetch({ query: "ab" })).bytes, 0, "an unsearchable prefetch is free");
-      const warm = await index.query({ query: "salvation army" }).stats;
+      const warm = (await index.query({ query: "salvation army" })).stats;
       ok(
-        warm.bytes - warm.lazy.bytes < coldStats.bytes - coldStats.lazy.bytes,
-        `prefetched query costs less (${warm.bytes - warm.lazy.bytes} vs ${coldStats.bytes - coldStats.lazy.bytes} bytes)`,
+        warm.bytes < coldStats.bytes,
+        `prefetched query costs less (${warm.bytes} vs ${coldStats.bytes} bytes)`,
       );
       await check(index, "salvation army", 20, "after prefetch");
       await index.clear();
@@ -389,16 +337,27 @@ export const cases: Case[] = [
     name: "clear() drops cached data; the index stays usable",
     async run(env) {
       const index = new Index({ baseUrl: env.indexUrl });
-      const first = await index.query({ query: "zen" }).stats;
+      eq(index.stats().open, false, "not open before first use");
+      const pending = index.query({ query: "zen" });
+      eq(index.stats().pending, 1, "one call in flight");
+      const first = (await pending).stats;
+      eq(
+        { open: index.stats().open, pending: index.stats().pending },
+        { open: true, pending: 0 },
+        "open, idle",
+      );
       ok((first.byKind["index.json"]?.requests ?? 0) === 1, "first query loads index.json");
-      const again = await index.query({ query: "zen" }).stats;
-      eq(again.bytes - again.lazy.bytes, 0, "a repeated query is served from cache");
+      const again = (await index.query({ query: "zen" })).stats;
+      eq(again.bytes, 0, "a repeated query is served from cache");
       await index.clear();
-      const after = await index.query({ query: "zen" }).stats;
+      eq(index.stats().open, false, "not open after clear()");
+      const after = (await index.query({ query: "zen" })).stats;
       ok((after.byKind["index.json"]?.requests ?? 0) === 1, "after clear(), index.json is loaded again");
       await check(index, "zen", 20, "after clear");
       await index.clear();
       await index.clear(); // idempotent
+      const other = new Index({ baseUrl: env.indexUrl });
+      ok(other.stats().id !== index.stats().id, "ids are unique");
     },
   },
   {
@@ -408,8 +367,8 @@ export const cases: Case[] = [
       const b = new Index({ getChunk: env.getChunk });
       await Promise.all([check(a, "red", 10, "a"), check(b, "red", 10, "b")]);
       await a.clear();
-      const s = await b.query({ query: "red", limit: 10 }).stats;
-      eq(s.bytes - s.lazy.bytes, 0, "clearing one index leaves the other's cache");
+      const s = (await b.query({ query: "red", limit: 10 })).stats;
+      eq(s.bytes, 0, "clearing one index leaves the other's cache");
       await check(a, "cross", 10, "a after clear");
       await b.clear();
     },
@@ -429,15 +388,13 @@ export const cases: Case[] = [
       const index = new Index({ baseUrl: env.indexUrl });
       const pre = new AbortController();
       pre.abort();
-      await rejects(index.query({ query: "red", signal: pre.signal }).eager, isAbort, "pre-aborted query");
+      await rejects(index.query({ query: "red", signal: pre.signal }), isAbort, "pre-aborted query");
       await rejects(index.prefetch({ query: "red", signal: pre.signal }), isAbort, "pre-aborted prefetch");
 
       const mid = new AbortController();
       const rs = index.query({ query: "cross", limit: 50, signal: mid.signal });
       mid.abort();
-      await rejects(rs.eager, isAbort, "aborted query: eager");
-      await rejects(rs.complete, isAbort, "aborted query: complete");
-      await rejects(rs.stats, isAbort, "aborted query: stats");
+      await rejects(rs, isAbort, "aborted query");
       await check(index, "cross", 50, "after abort");
       await index.clear();
     },
@@ -446,11 +403,7 @@ export const cases: Case[] = [
     name: "errors: no Range support, missing index, failing getChunk",
     async run(env) {
       const noRange = new Index({ baseUrl: env.noRangeUrl });
-      await rejects(
-        noRange.query({ query: "red" }).eager,
-        (e) => /Range/.test(e.message),
-        "server without Range",
-      );
+      await rejects(noRange.query({ query: "red" }), (e) => /Range/.test(e.message), "server without Range");
       await noRange.clear();
 
       const missing = new Index({ baseUrl: new URL("/nope/", env.indexUrl).href });
@@ -463,7 +416,7 @@ export const cases: Case[] = [
         },
       });
       await rejects(
-        failing.query({ query: "red" }).eager,
+        failing.query({ query: "red" }),
         (e) => /disk on fire/.test(e.message),
         "failing getChunk",
       );
@@ -472,7 +425,7 @@ export const cases: Case[] = [
       const short = new Index({
         getChunk: async (req) => (await toBuffer(await env.getChunk(req))).slice(0, 1),
       });
-      await rejects(short.query({ query: "red" }).eager, () => true, "getChunk returning the wrong length");
+      await rejects(short.query({ query: "red" }), () => true, "getChunk returning the wrong length");
       await short.clear();
     },
   },
@@ -490,30 +443,28 @@ export const cases: Case[] = [
     name: "a garbage-collected Index releases its worker state",
     async run(env) {
       if (!env.gc) return; // no way to force GC here (browsers)
-      const before = workerStats();
-      await (async () => {
+      // Tracked by id, so other tests' indexes (and when they're collected) don't matter.
+      const id = await (async () => {
         const index = new Index({ baseUrl: env.indexUrl });
-        await index.query({ query: "red" }).complete;
+        await index.query({ query: "red" });
         // Checked while `index` is still referenced: after this scope it may be collected at any time.
-        ok(workerStats().open === before.open + 1, "the index is open in the worker");
+        const s = index.stats();
+        eq(
+          { open: s.open, pending: s.pending },
+          { open: true, pending: 0 },
+          "the index is open in the worker",
+        );
+        ok(workerStats().openIndexes.includes(s.id), "workerStats lists it");
+        return s.id;
       })();
-      // Other tests' indexes are cleared (not open), so `open` counts only this one.
-      for (let i = 0; i < 50 && workerStats().open > before.open; i++) {
+      for (let i = 0; i < 50 && workerStats().openIndexes.includes(id); i++) {
         await env.gc();
         await new Promise((r) => setTimeout(r, 50));
       }
-      eq(workerStats().open, before.open, "the finalized index's worker state was cleared");
+      ok(!workerStats().openIndexes.includes(id), "the finalized index's worker state was cleared");
     },
   },
 ];
-
-function idOfEager(r: Result): number {
-  // Eager rows don't have `id` (it's lazy): find the record by text + columns.
-  const rec = records.find(
-    (x) => x.name === r.text && x.city === r.row["city"] && x.state === r.row["state"],
-  );
-  return rec!.id;
-}
 
 async function toBuffer(b: Uint8Array | ArrayBuffer): Promise<ArrayBuffer> {
   return b instanceof ArrayBuffer

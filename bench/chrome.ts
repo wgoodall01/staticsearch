@@ -4,8 +4,8 @@
 //
 // Serves bench/.indexes over local HTTP/1.1 (with Range), opens Chrome through
 // Playwright with DevTools' "Slow 4G" network emulation, and
-// times cold queries in the page: a new Index each, from query() to the first
-// results and to complete results. Prints them next to what bench/report.ts's
+// times cold queries in the page: a new Index each, from query() to its
+// results. Prints them next to what bench/report.ts's
 // model predicts for the same queries from bench/.results (same requests,
 // rounds and bytes), on HTTP/1.1 with this server's response headers.
 
@@ -36,9 +36,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: { queries: { type: "string" } },
 });
-const variants = positionals.length
-  ? positionals
-  : ["baseline", "granules-rows-128-dict", "granules-columns-128-dict"];
+const variants = positionals.length ? positionals : ["baseline", "granules-128"];
 const n = Number(values.queries ?? 8);
 // An even spread over the query groups.
 const queries = Array.from({ length: n }, (_, i) => QUERIES[Math.floor((i * QUERIES.length) / n)]!.query);
@@ -49,13 +47,10 @@ window.run = async (base, query) => {
   const index = new Index({ baseUrl: base });
   await index.info();
   const t0 = performance.now();
-  const rs = index.query({ query, limit: 20 });
-  const eager = await rs.eager;
-  const t1 = performance.now();
-  const complete = await rs.complete;
-  const t2 = performance.now();
+  const { results } = await index.query({ query, limit: 20 });
+  const ms = performance.now() - t0;
   await index.clear();
-  return { eager: t1 - t0, complete: t2 - t0, results: complete.length, first: eager[0]?.text ?? null };
+  return { ms, results: results.length };
 };
 window.ready = true;
 </script>`;
@@ -130,32 +125,28 @@ try {
     `Chrome ${browser.version()}, Slow 4G (${SLOW_4G.latency} ms, ${((SLOW_4G.downloadThroughput * 8) / 1e6).toFixed(2)} Mbit/s), HTTP/1.1; ` +
       `${headerBytes} B response headers per request\n`,
   );
-  console.log(
-    "| Variant | Query | rt | req | KB | First results: measured / model | Complete: measured / model |",
-  );
-  console.log("|---|---|--:|--:|--:|--:|--:|");
+  console.log("| Variant | Query | rt | req | KB | Measured / model |");
+  console.log("|---|---|--:|--:|--:|--:|");
   for (const v of variants) {
     const run = JSON.parse(await readFile(path.join(here, ".results", `${v}.json`), "utf8")) as VariantRun;
-    let sum = { me: 0, pe: 0, mc: 0, pc: 0 };
+    let sum = { measured: 0, modeled: 0 };
     for (const query of queries) {
       const q = run.queries.find((x) => x.query === query)!;
       const r = (await page.evaluate(([base, qq]) => (window as unknown as { run: Function }).run(base, qq), [
         `/indexes/${v}/`,
         query,
-      ] as const)) as { eager: number; complete: number; results: number };
+      ] as const)) as { ms: number; results: number };
       if (r.results !== q.results)
         throw new Error(`${v} ${query}: ${r.results} results in Chrome, ${q.results} in the benchmark`);
-      const pe = model(q.eager);
-      const pc = model(q.complete);
-      sum = { me: sum.me + r.eager, pe: sum.pe + pe, mc: sum.mc + r.complete, pc: sum.pc + pc };
+      const modeled = model(q.cost);
+      sum = { measured: sum.measured + r.ms, modeled: sum.modeled + modeled };
       console.log(
-        `| \`${v}\` | ${query} | ${q.complete.rounds.length} | ${q.complete.requests} | ${(q.complete.bytes / 1024).toFixed(0)} | ` +
-          `${r.eager.toFixed(0)} / ${pe.toFixed(0)} ms | ${r.complete.toFixed(0)} / ${pc.toFixed(0)} ms |`,
+        `| \`${v}\` | ${query} | ${q.cost.rounds.length} | ${q.cost.requests} | ${(q.cost.bytes / 1024).toFixed(0)} | ` +
+          `${r.ms.toFixed(0)} / ${modeled.toFixed(0)} ms |`,
       );
     }
     console.log(
-      `| \`${v}\` | **mean** | | | | **${(sum.me / n).toFixed(0)} / ${(sum.pe / n).toFixed(0)} ms** | ` +
-        `**${(sum.mc / n).toFixed(0)} / ${(sum.pc / n).toFixed(0)} ms** |`,
+      `| \`${v}\` | **mean** | | | | **${(sum.measured / n).toFixed(0)} / ${(sum.modeled / n).toFixed(0)} ms** |`,
     );
   }
 } finally {

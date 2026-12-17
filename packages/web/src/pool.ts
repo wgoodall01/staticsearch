@@ -12,6 +12,10 @@ interface WorkerLike {
 }
 
 interface Pending {
+  /** The index the call is for. */
+  handle: number;
+  /** A caller's call (query, prefetch, info), not open/clear bookkeeping. */
+  user: boolean;
   resolve(v: unknown): void;
   reject(e: unknown): void;
 }
@@ -48,10 +52,16 @@ export class Pool {
   constructor(private readonly workerUrl: URL | null) {}
 
   /** Counts for diagnostics and tests. */
-  stats(): { indexes: number; open: number; pending: number; worker: boolean } {
-    let open = 0;
-    for (const h of this.handles.values()) if (h.opened) open++;
+  stats(): { indexes: number; open: number[]; pending: number; worker: boolean } {
+    const open = [...this.handles].filter(([, h]) => h.opened).map(([handle]) => handle);
     return { indexes: this.handles.size, open, pending: this.pending.size, worker: this.worker !== null };
+  }
+
+  /** One index's state: open in the worker, and its calls in flight. */
+  handleStats(handle: number): { open: boolean; pending: number } {
+    let pending = 0;
+    for (const p of this.pending.values()) if (p.handle === handle && p.user) pending++;
+    return { open: this.handles.get(handle)?.opened ?? false, pending };
   }
 
   /** Register an index; it opens in the worker on first use. */
@@ -110,6 +120,8 @@ export class Pool {
         this.idle();
       };
       this.pending.set(id, {
+        handle: args.handle,
+        user: op !== "open" && op !== "clear",
         resolve: (v) => {
           signal?.removeEventListener("abort", onAbort);
           resolve(v as Ops[K]["result"]);
@@ -260,13 +272,20 @@ export class Pool {
 
 const pools = new Map<string, Pool>();
 
-/** Totals over every worker pool: live indexes, indexes open in a worker, calls in flight, running workers. */
-export function poolStats(): { indexes: number; open: number; pending: number; workers: number } {
-  const t = { indexes: 0, open: 0, pending: 0, workers: 0 };
+/** Totals over every worker pool: live indexes, indexes open in a worker (and their ids), calls in flight, running workers. */
+export function poolStats(): {
+  indexes: number;
+  open: number;
+  openIndexes: number[];
+  pending: number;
+  workers: number;
+} {
+  const t = { indexes: 0, open: 0, openIndexes: [] as number[], pending: 0, workers: 0 };
   for (const p of pools.values()) {
     const s = p.stats();
     t.indexes += s.indexes;
-    t.open += s.open;
+    t.open += s.open.length;
+    t.openIndexes.push(...s.open);
     t.pending += s.pending;
     t.workers += s.worker ? 1 : 0;
   }

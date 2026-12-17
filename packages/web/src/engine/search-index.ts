@@ -10,8 +10,7 @@
 // The planner decides which posting lists to fetch. Sketches (k hashes per list)
 // estimate how much two lists overlap without fetching either, so a list is only
 // fetched when the verification work it's expected to save costs more bytes
-// than the list itself. An index built without sketches (k = 0) fetches each
-// term's smallest list and leaves tier lists to the cursor's adaptive step.
+// than the list itself.
 
 import { parquetRead } from "hyparquet";
 import { asBytes, type GetChunk } from "../chunks.ts";
@@ -30,11 +29,12 @@ import type { PlannedList, QueryPlan } from "../protocol.ts";
 import { decompress, parquetCompressors as compressors } from "./codec.ts";
 import { Cursor, type TierFilter } from "./cursor.ts";
 import { type Ctx, memo, RangeFile } from "./io.ts";
-import { type DocsStore, openStore } from "./store.ts";
+import { DocsStore } from "./store.ts";
 
 /**
  * Planner cost model. CHECK_BYTES: about what verifying one candidate costs when
- * candidates are scattered (≈ one docs page each). RESULTS: how many matches a
+ * candidates are scattered (≈ one docs granule each: 2.8 KB on average for
+ * 32-row granules of the IRS EO BMF). RESULTS: how many matches a
  * typical page of results needs. A list is worth fetching if the checks it saves
  * cost more than its bytes.
  */
@@ -42,12 +42,6 @@ export const CHECK_BYTES = 3 * 1024;
 export const RESULTS = 20;
 /** At most this many tier lists are planned up front (the walk may add more). */
 const MAX_TIER_LISTS = 3;
-/**
- * Sketches are read in aligned chunks of this many bytes (at least one sketch),
- * and cached. A query's trigrams are rarely neighbors in sorted order, so a
- * bigger chunk costs bytes without saving requests: one sketch per read.
- */
-const SKETCH_READ_BYTES = 0;
 
 interface DirEntry {
   row: number;
@@ -91,11 +85,11 @@ export class SearchIndex {
     readonly manifest: IndexManifest,
     private readonly directory: Map<string, DirEntry>,
     private readonly postings: RangeFile,
-    private readonly sketchFile: RangeFile | null,
+    private readonly sketchFile: RangeFile,
     readonly docs: DocsStore,
   ) {}
 
-  /** Load the index's metadata: index.json, the postings directory and what the docs store needs. */
+  /** Load the index's metadata: index.json and the postings directory. */
   static async open(getChunk: GetChunk, ctx: Ctx): Promise<SearchIndex> {
     const json = asBytes(await getChunk({ subpath: "index.json", range: {} }));
     ctx.meter.add("index.json", json.byteLength);
@@ -111,17 +105,15 @@ export class SearchIndex {
       return new RangeFile(getChunk, name, size);
     };
     const idxFile = file("postings.idx.parquet");
-    const [directory, docs] = await Promise.all([
-      idxFile.slice(0, idxFile.size, ctx, "postings directory").then(readDirectory),
-      openStore(manifest.store, manifest.columns, manifest.docs, file, ctx),
-    ]);
-    const sketches = manifest.sketch.values > 0 ? file("postings.sketch.bin") : null;
-    return new SearchIndex(manifest, directory, file("postings.bin"), sketches, docs);
-  }
-
-  /** Whether the index has posting-list sketches. */
-  get sketched(): boolean {
-    return this.sketchFile !== null;
+    const directory = await idxFile.slice(0, idxFile.size, ctx, "postings directory").then(readDirectory);
+    const docs = new DocsStore(
+      manifest.store,
+      manifest.columns,
+      manifest.docs,
+      file("docs.idx"),
+      file("docs.bin"),
+    );
+    return new SearchIndex(manifest, directory, file("postings.bin"), file("postings.sketch.bin"), docs);
   }
 
   has(tri: string): boolean {
@@ -142,36 +134,18 @@ export class SearchIndex {
       const e = this.directory.get(tri);
       if (!e) throw new Error(`no posting list for ${JSON.stringify(tri)}`);
       const bytes = await this.postings.slice(e.offset, e.offset + e.length, ctx, "postings");
-      return decodeDeltaVarint(await decompress(this.manifest.postingsCodec, bytes));
+      return decodeDeltaVarint(decompress(bytes));
     });
   }
 
   /** One trigram's sketch: its k smallest docid hashes, ascending. */
   sketch(tri: string, ctx: Ctx): Promise<number[]> {
-    const sketchFile = this.sketchFile;
-    if (!sketchFile) return Promise.resolve([]);
     return memo(this.sketches, tri, async () => {
       const e = this.directory.get(tri);
       if (!e) throw new Error(`no sketch for ${JSON.stringify(tri)}`);
       const { stride, values, empty } = this.manifest.sketch;
-      const chunk = Math.max(stride, SKETCH_READ_BYTES);
-      const start = e.row * stride;
-      const end = start + stride;
-      const bytes = new Uint8Array(stride);
-      const reads: Promise<void>[] = [];
-      for (let c = Math.floor(start / chunk); c * chunk < end; c++) {
-        const at = c * chunk;
-        const chunkEnd = Math.min(at + chunk, sketchFile.size);
-        reads.push(
-          sketchFile.slice(at, chunkEnd, ctx, "sketches").then((buf) => {
-            const lo = Math.max(start, at);
-            const hi = Math.min(end, chunkEnd);
-            bytes.set(buf.subarray(lo - at, hi - at), lo - start);
-          }),
-        );
-      }
-      await Promise.all(reads);
-      const view = new DataView(bytes.buffer);
+      const bytes = await this.sketchFile.slice(e.row * stride, (e.row + 1) * stride, ctx, "sketches");
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const out: number[] = [];
       for (let i = 0; i < values; i++) {
         const h = view.getUint32(i * 4, true);
@@ -246,7 +220,6 @@ export class SearchIndex {
       all.sort((a, b) => a.bytes - b.bytes);
       plan.push({ term, all, anchor: all[0]!, use: [all[0]!] });
     }
-    if (!this.sketched) return { plan, missing: null };
     const tris = [...new Set(plan.flatMap((t) => t.all.map((c) => c.tri)))];
     const sk = new Map(
       await Promise.all(tris.map(async (tri) => [tri, await this.sketch(tri, ctx)] as const)),
@@ -281,7 +254,6 @@ export class SearchIndex {
         ? { tri, level, bytes: 0, missing: true }
         : { tri, level, bytes, missing: false };
     });
-    if (!this.sketched) return filters;
     const nc = candidates.length;
     const sc = bottomKOfDocids(candidates, this.manifest.sketch.values);
     await Promise.all(
@@ -313,11 +285,9 @@ export class SearchIndex {
     if (!p.indexed.length) return;
     const content = p.indexed.flatMap(trigrams);
     const boundary = boundaryTrigrams(p.qn, p.terms).map((f) => f.tri);
-    if (this.sketched) {
-      await Promise.all(
-        [...new Set([...content, ...boundary])].filter((t) => this.has(t)).map((t) => this.sketch(t, ctx)),
-      );
-    }
+    await Promise.all(
+      [...new Set([...content, ...boundary])].filter((t) => this.has(t)).map((t) => this.sketch(t, ctx)),
+    );
     const { plan, missing } = await this.planTerms(p, ctx);
     if (missing) return;
     const lists = await Promise.all(plan.flatMap((t) => t.use).map((c) => this.postingList(c.tri, ctx)));
@@ -341,10 +311,8 @@ export class SearchIndex {
     if (!plan.searchable) return empty();
     // The tier step needs the boundary trigrams' sketches: start them now, in
     // the same round trip as the term trigrams' sketches.
-    if (this.sketched) {
-      for (const f of boundaryTrigrams(p.qn, p.terms)) {
-        if (this.has(f.tri)) this.sketch(f.tri, ctx).catch(() => {});
-      }
+    for (const f of boundaryTrigrams(p.qn, p.terms)) {
+      if (this.has(f.tri)) this.sketch(f.tri, ctx).catch(() => {});
     }
     const { plan: terms, missing } = await this.planTerms(p, ctx);
     if (missing) {

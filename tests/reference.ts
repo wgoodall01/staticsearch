@@ -9,7 +9,7 @@ import {
   tierOf,
   toJsonValue,
 } from "@staticsearch/web/format";
-import { EAGER_COLUMNS, type FixtureRecord, LAZY_COLUMNS } from "./fixture.ts";
+import { type FixtureRecord, STORED_COLUMNS } from "./fixture.ts";
 
 export interface Expected {
   id: number;
@@ -49,10 +49,9 @@ export class Reference {
 }
 
 /** The row a search should return for a record (JSON-packed values). */
-export function expectedRow(rec: FixtureRecord, complete: boolean): Record<string, unknown> {
+export function expectedRow(rec: FixtureRecord): Record<string, unknown> {
   const row: Record<string, unknown> = {};
   const all = rec as unknown as Record<string, unknown>;
-  for (const c of EAGER_COLUMNS) row[c] = toJsonValue(all[c]);
-  if (complete) for (const c of LAZY_COLUMNS) row[c] = toJsonValue(all[c]);
+  for (const c of STORED_COLUMNS) row[c] = toJsonValue(all[c]);
   return row;
 }

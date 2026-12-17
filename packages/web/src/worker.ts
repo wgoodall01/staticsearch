@@ -2,7 +2,7 @@
 // worker_threads worker; either way it speaks the protocol in protocol.ts.
 //
 // The worker holds every index's state, keyed by handle: the opened index
-// (directory, docs footer), every posting list, sketch and docs page fetched so
+// (its postings directory), every posting list, sketch and docs granule fetched so
 // far, and the cursor of the handle's last query (so asking the same query for
 // more results continues where it left off). `clear` drops a handle's state.
 
@@ -21,8 +21,6 @@ import type {
   QueryArgs,
   QueryPlan,
   QueryReply,
-  RowsArgs,
-  RowsReply,
   ToWorker,
   WireHit,
 } from "./protocol.ts";
@@ -73,7 +71,6 @@ interface LastQuery {
   plan: QueryPlan;
   cursor: Cursor;
   hits: CursorHit[];
-  eager: Map<number, Record<string, unknown>>;
   /** Serializes use of the cursor. */
   lock: Promise<unknown>;
 }
@@ -121,12 +118,6 @@ function indexOf(h: HandleState, ctx: Ctx): Promise<SearchIndex> {
   return h.index;
 }
 
-async function lazyRows(ix: SearchIndex, docids: readonly number[], ctx: Ctx) {
-  if (!ix.manifest.columns.lazy.length) return docids.map(() => ({}));
-  const values = await ix.docs.fields("lazy", docids, ctx);
-  return docids.map((d) => values.get(d) ?? {});
-}
-
 // ------------------------------------------------------------------ operations
 
 type Handler<K extends keyof Ops> = (args: Ops[K]["args"], ctx: Ctx) => Promise<Ops[K]["result"]>;
@@ -152,7 +143,7 @@ const ops: { [K in keyof Ops]: Handler<K> } = {
     return ctx.meter.snapshot();
   },
 
-  async query({ handle, query, limit, includeLazy }: QueryArgs, ctx): Promise<QueryReply> {
+  async query({ handle, query, limit }: QueryArgs, ctx): Promise<QueryReply> {
     const t0 = performance.now();
     const h = stateOf(handle);
     const ix = await indexOf(h, ctx);
@@ -160,7 +151,7 @@ const ops: { [K in keyof Ops]: Handler<K> } = {
     let last = h.last;
     if (!last || last.qn !== qn) {
       const { plan, cursor } = await ix.search(query, ctx);
-      last = { qn, plan, cursor, hits: [], eager: new Map(), lock: Promise.resolve() };
+      last = { qn, plan, cursor, hits: [], lock: Promise.resolve() };
       h.last = last;
     }
     const q = last;
@@ -181,24 +172,17 @@ const ops: { [K in keyof Ops]: Handler<K> } = {
     await run;
 
     const top = q.hits.slice(0, limit);
-    const extra = ix.manifest.columns.eager.length > 1;
-    const missing = extra ? top.filter((x) => !q.eager.has(x.docid)).map((x) => x.docid) : [];
-    const [eagerValues, lazy] = await Promise.all([
-      missing.length ? ix.docs.fields("eager", missing, ctx) : null,
-      includeLazy && top.length
-        ? lazyRows(
-            ix,
-            top.map((x) => x.docid),
-            ctx,
-          )
-        : null,
-    ]);
-    for (const d of missing) q.eager.set(d, eagerValues?.get(d) ?? {});
-    const hits = top.map((x, i): WireHit => {
-      const w: WireHit = { docid: x.docid, tier: x.tier, text: x.text, eager: q.eager.get(x.docid) ?? {} };
-      if (lazy) w.lazy = lazy[i]!;
-      return w;
-    });
+    // The cursor read these rows' granules to verify their texts: no more reads.
+    const rows = await ix.docs.rows(
+      top.map((x) => x.docid),
+      ctx,
+    );
+    const hits = top.map((x): WireHit => ({
+      docid: x.docid,
+      tier: x.tier,
+      text: x.text,
+      row: rows.get(x.docid)!,
+    }));
     const plan: QueryPlan = {
       ...q.plan,
       lists: [...q.plan.lists, ...SearchIndex.tierLists(q.cursor.filters)],
@@ -206,19 +190,11 @@ const ops: { [K in keyof Ops]: Handler<K> } = {
     };
     return {
       hits,
-      columns: ix.manifest.columns,
       more: q.hits.length > limit,
       plan,
       stats: ctx.meter.snapshot(),
       ms: performance.now() - t0,
     };
-  },
-
-  async rows({ handle, docids }: RowsArgs, ctx): Promise<RowsReply> {
-    const t0 = performance.now();
-    const ix = await indexOf(stateOf(handle), ctx);
-    const rows = await lazyRows(ix, docids, ctx);
-    return { rows, stats: ctx.meter.snapshot(), ms: performance.now() - t0 };
   },
 
   async clear({ handle }: HandleArgs) {

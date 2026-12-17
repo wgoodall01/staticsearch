@@ -2,5 +2,5 @@
 import { Index } from "@staticsearch/web";
 
 const index = new Index({ baseUrl: process.argv[2]! });
-const results = await index.query({ query: "red cross", limit: 3 }).complete;
+const { results } = await index.query({ query: "red cross", limit: 3 });
 console.log(`results: ${results.length}`);
