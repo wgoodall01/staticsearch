@@ -199,7 +199,7 @@ export class Pool {
   }
 
   private failAll(e: unknown): void {
-    for (const id of [...this.pending.keys()]) this.settle(id, false, e);
+    for (const id of this.pending.keys()) this.settle(id, false, e); // deleting while iterating a Map is safe
   }
 
   private ensure(): Promise<WorkerLike> {
@@ -244,9 +244,7 @@ export class Pool {
     }
     const spec = "node:worker_threads";
     const { Worker: NodeWorker } = (await import(/* @vite-ignore */ /* webpackIgnore: true */ spec)) as {
-      Worker: new (
-        url: URL,
-      ) => {
+      Worker: new (url: URL) => {
         postMessage(msg: unknown, transfer?: Transferable[]): void;
         on(type: string, fn: (v: unknown) => void): void;
         terminate(): Promise<number>;

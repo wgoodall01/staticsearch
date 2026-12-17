@@ -182,7 +182,7 @@ export function decodeDeltaVarint(bytes: Uint8Array): Uint32Array {
   const out = new Uint32Array(bytes.length);
   let n = 0;
   let prev = 0;
-  for (let i = 0; i < bytes.length; ) {
+  for (let i = 0; i < bytes.length;) {
     let d = 0;
     let shift = 0;
     let b: number;

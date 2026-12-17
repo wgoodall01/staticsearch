@@ -122,8 +122,7 @@ export function generate(): FixtureRecord[] {
     const x = r();
     if (x < 0.005) name = null;
     else if (x < 0.01) name = pick(r, ["", "  ", "---", "&"]);
-    else if (x < 0.02 && out.length)
-      name = out[Math.floor(r() * out.length)]!.name; // duplicate
+    else if (x < 0.02 && out.length) name = out[Math.floor(r() * out.length)]!.name; // duplicate
     else {
       const n = 1 + Math.floor(r() * r() * 6);
       const words: string[] = [];
