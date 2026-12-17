@@ -5,13 +5,14 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cases } from "./cases.ts";
+import { cliCases } from "./cli-cases.ts";
 import { localEnv } from "./local.ts";
 
 const gcFn = (globalThis as { gc?: () => void }).gc;
 const { env, server } = await localEnv(gcFn && (async () => gcFn()));
 after(() => server.close());
 
-for (const c of cases) test(c.name, { timeout: 60_000 }, () => c.run(env));
+for (const c of [...cases, ...cliCases]) test(c.name, { timeout: 60_000 }, () => c.run(env));
 
 test("a script using an Index exits on its own (the idle worker doesn't hold the process)", async () => {
   // Async: the child queries this process's test server, which needs the event loop.

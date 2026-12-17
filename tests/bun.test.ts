@@ -2,12 +2,13 @@
 import { afterAll, expect, test } from "bun:test";
 import path from "node:path";
 import { cases } from "./cases.ts";
+import { cliCases } from "./cli-cases.ts";
 import { localEnv } from "./local.ts";
 
 const { env, server } = await localEnv(async () => Bun.gc(true));
 afterAll(() => server.close());
 
-for (const c of cases) test(c.name, () => c.run(env), 60_000);
+for (const c of [...cases, ...cliCases]) test(c.name, () => c.run(env), 60_000);
 
 test("a script using an Index exits on its own (the idle worker doesn't hold the process)", async () => {
   const proc = Bun.spawn([process.execPath, path.join(import.meta.dir, "exits.ts"), env.indexUrl], {
