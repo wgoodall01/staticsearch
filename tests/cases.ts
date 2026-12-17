@@ -337,16 +337,27 @@ export const cases: Case[] = [
     name: "clear() drops cached data; the index stays usable",
     async run(env) {
       const index = new Index({ baseUrl: env.indexUrl });
-      const first = (await index.query({ query: "zen" })).stats;
+      eq(index.stats().open, false, "not open before first use");
+      const pending = index.query({ query: "zen" });
+      eq(index.stats().pending, 1, "one call in flight");
+      const first = (await pending).stats;
+      eq(
+        { open: index.stats().open, pending: index.stats().pending },
+        { open: true, pending: 0 },
+        "open, idle",
+      );
       ok((first.byKind["index.json"]?.requests ?? 0) === 1, "first query loads index.json");
       const again = (await index.query({ query: "zen" })).stats;
       eq(again.bytes, 0, "a repeated query is served from cache");
       await index.clear();
+      eq(index.stats().open, false, "not open after clear()");
       const after = (await index.query({ query: "zen" })).stats;
       ok((after.byKind["index.json"]?.requests ?? 0) === 1, "after clear(), index.json is loaded again");
       await check(index, "zen", 20, "after clear");
       await index.clear();
       await index.clear(); // idempotent
+      const other = new Index({ baseUrl: env.indexUrl });
+      ok(other.stats().id !== index.stats().id, "ids are unique");
     },
   },
   {
@@ -432,19 +443,25 @@ export const cases: Case[] = [
     name: "a garbage-collected Index releases its worker state",
     async run(env) {
       if (!env.gc) return; // no way to force GC here (browsers)
-      const before = workerStats();
-      await (async () => {
+      // Tracked by id, so other tests' indexes (and when they're collected) don't matter.
+      const id = await (async () => {
         const index = new Index({ baseUrl: env.indexUrl });
         await index.query({ query: "red" });
         // Checked while `index` is still referenced: after this scope it may be collected at any time.
-        ok(workerStats().open === before.open + 1, "the index is open in the worker");
+        const s = index.stats();
+        eq(
+          { open: s.open, pending: s.pending },
+          { open: true, pending: 0 },
+          "the index is open in the worker",
+        );
+        ok(workerStats().openIndexes.includes(s.id), "workerStats lists it");
+        return s.id;
       })();
-      // Other tests' indexes are cleared (not open), so `open` counts only this one.
-      for (let i = 0; i < 50 && workerStats().open > before.open; i++) {
+      for (let i = 0; i < 50 && workerStats().openIndexes.includes(id); i++) {
         await env.gc();
         await new Promise((r) => setTimeout(r, 50));
       }
-      eq(workerStats().open, before.open, "the finalized index's worker state was cleared");
+      ok(!workerStats().openIndexes.includes(id), "the finalized index's worker state was cleared");
     },
   },
 ];

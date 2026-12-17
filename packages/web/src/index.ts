@@ -104,6 +104,16 @@ const DEFAULT_LIMIT = 20;
 
 let nextHandle = 1;
 
+/** One index's state, from {@link Index.stats}. */
+export interface IndexStats {
+  /** Unique to this Index for the life of the page or process; see {@link workerStats}'s `openIndexes`. */
+  id: number;
+  /** Whether the index has state (opened index, cached data) in a worker. */
+  open: boolean;
+  /** Calls in flight for this index (queries, prefetches, info). */
+  pending: number;
+}
+
 /** Symbol.dispose where supported; a registered stand-in elsewhere (never undefined). */
 const DISPOSE: typeof Symbol.dispose =
   Symbol.dispose ?? (Symbol.for("Symbol.dispose") as typeof Symbol.dispose);
@@ -148,6 +158,11 @@ export class Index<R extends Row = Row> {
       throw new TypeError("staticsearch: new Index() needs { baseUrl } or { getChunk }");
     }
     registry.register(this, { pool: this.pool, handle: this.handle }, this);
+  }
+
+  /** Diagnostics for this index: its id, whether it's open in a worker, and calls in flight. */
+  stats(): IndexStats {
+    return { id: this.handle, ...this.pool.handleStats(this.handle) };
   }
 
   /** The index's metadata (index.json): document count, columns, sizes, build info. */
@@ -208,10 +223,17 @@ export class Index<R extends Row = Row> {
 
 /**
  * Diagnostics: how many Index objects are alive, how many have state in a
- * worker, calls in flight, and running workers. Useful to check that indexes
- * are released (by {@link Index.clear} or garbage collection).
+ * worker (and their {@link IndexStats.id}s), calls in flight, and running
+ * workers. Useful to check that indexes are released (by {@link Index.clear}
+ * or garbage collection).
  */
-export function workerStats(): { indexes: number; open: number; pending: number; workers: number } {
+export function workerStats(): {
+  indexes: number;
+  open: number;
+  openIndexes: number[];
+  pending: number;
+  workers: number;
+} {
   return poolStats();
 }
 

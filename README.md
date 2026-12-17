@@ -384,17 +384,33 @@ so state lives until it's released:
   unreachable. When that happens is up to the garbage collector, so prefer
   `clear()` for indexes you're done with.
 
+### `index.stats(): IndexStats`
+
+```ts
+interface IndexStats {
+  id: number;       // unique to this Index; matches workerStats().openIndexes
+  open: boolean;    // has state (opened index, cached data) in a worker
+  pending: number;  // this index's calls in flight (query, prefetch, info)
+}
+```
+
+Synchronous diagnostics for one index.
+
 ### Other exports
 
 ```ts
 function normalize(s: string): string;  // the tokenizer's normalization
 const MIN_TERM_LENGTH: 3;
 const MATCH_KINDS: readonly ["phrase", "phrase-start", "word-starts", "substring"];
-function workerStats(): { indexes: number; open: number; pending: number; workers: number };
+function workerStats(): {
+  indexes: number; open: number; openIndexes: number[]; pending: number; workers: number;
+};
 ```
 
-`workerStats()` counts live `Index` objects, those with state in a worker, calls
-in flight and running workers: a way to check that indexes are released.
+`workerStats()` counts live `Index` objects, those with state in a worker (and
+lists their `IndexStats.id`s), calls in flight and running workers: a way to
+check that indexes are released, including by garbage collection, when the
+`Index` itself is gone.
 
 `@staticsearch/web/format` exports the index format itself (tokenizer, trigram
 and hash functions, varint codec, tier rules, the `IndexManifest` type) for
