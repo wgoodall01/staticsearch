@@ -170,8 +170,7 @@ export class Cursor {
       if (await this.refine(u.T, n - hits.length, ctx)) continue;
       // What's still needed, plus a little slack for false positives.
       const batch = this.take(n - hits.length + 4);
-      const texts = await this.ix.readColumn(
-        "text",
+      const texts = await this.ix.docs.texts(
         batch.map((i) => this.candidates[i]!),
         ctx,
       );
@@ -179,7 +178,7 @@ export class Cursor {
         this.done[i] = 1;
         this.checked++;
         const docid = this.candidates[i]!;
-        const text = String(texts.get(docid) ?? "");
+        const text = texts.get(docid) ?? "";
         const norm = normalize(text);
         const match = matches(norm, terms);
         const tier = match ? tierOf(norm, qn, terms) : null;

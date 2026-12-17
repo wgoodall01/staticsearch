@@ -6,10 +6,11 @@
 // far, and the cursor of the handle's last query (so asking the same query for
 // more results continues where it left off). `clear` drops a handle's state.
 
+import { fetchChunks, type GetChunk } from "./chunks.ts";
 import type { Cursor, CursorHit } from "./engine/cursor.ts";
-import { CancelToken, type ChunkSource, type Ctx, HttpSource, Meter } from "./engine/io.ts";
+import { CancelToken, type Ctx, Meter } from "./engine/io.ts";
 import { prepare, SearchIndex } from "./engine/search-index.ts";
-import { DOCS_COLUMNS, type IndexManifest } from "./format.ts";
+import type { IndexManifest } from "./format.ts";
 import type {
   FetchStats,
   FromWorker,
@@ -78,7 +79,7 @@ interface LastQuery {
 }
 
 interface HandleState {
-  source: ChunkSource;
+  getChunk: GetChunk;
   index: Promise<SearchIndex> | null;
   last: LastQuery | null;
 }
@@ -89,19 +90,18 @@ const chunkWaiters = new Map<number, { resolve: (b: Uint8Array) => void; reject:
 let nextChunk = 1;
 let port: Port;
 
-/** Reads through the main thread's getChunk. */
-class RpcSource implements ChunkSource {
-  constructor(private readonly handle: number) {}
-  read(subpath: string, lo?: number, hi?: number): Promise<Uint8Array> {
+/** A GetChunk that asks the main thread, which calls the caller's getChunk. */
+function rpcChunks(handle: number): GetChunk {
+  return ({ subpath, range: { lo, hi } }) => {
     const id = nextChunk++;
     return new Promise((resolve, reject) => {
       chunkWaiters.set(id, { resolve, reject });
-      const msg: FromWorker = { type: "chunk", id, handle: this.handle, subpath };
+      const msg: FromWorker = { type: "chunk", id, handle, subpath };
       if (lo !== undefined) msg.lo = lo;
       if (hi !== undefined) msg.hi = hi;
       port.post(msg);
     });
-  }
+  };
 }
 
 function stateOf(handle: number): HandleState {
@@ -112,7 +112,7 @@ function stateOf(handle: number): HandleState {
 
 function indexOf(h: HandleState, ctx: Ctx): Promise<SearchIndex> {
   if (!h.index) {
-    const p = SearchIndex.open(h.source, ctx);
+    const p = SearchIndex.open(h.getChunk, ctx);
     h.index = p;
     p.catch(() => {
       if (h.index === p) h.index = null; // retry on next use
@@ -121,15 +121,10 @@ function indexOf(h: HandleState, ctx: Ctx): Promise<SearchIndex> {
   return h.index;
 }
 
-function parseJson(v: unknown): Record<string, unknown> {
-  if (typeof v !== "string" || !v) return {};
-  return JSON.parse(v) as Record<string, unknown>;
-}
-
 async function lazyRows(ix: SearchIndex, docids: readonly number[], ctx: Ctx) {
   if (!ix.manifest.columns.lazy.length) return docids.map(() => ({}));
-  const values = await ix.readColumn(DOCS_COLUMNS.lazy, docids, ctx);
-  return docids.map((d) => parseJson(values.get(d)));
+  const values = await ix.docs.fields("lazy", docids, ctx);
+  return docids.map((d) => values.get(d) ?? {});
 }
 
 // ------------------------------------------------------------------ operations
@@ -139,7 +134,8 @@ type Handler<K extends keyof Ops> = (args: Ops[K]["args"], ctx: Ctx) => Promise<
 const ops: { [K in keyof Ops]: Handler<K> } = {
   async open({ handle, baseUrl }: OpenArgs) {
     handles.set(handle, {
-      source: baseUrl === null ? new RpcSource(handle) : new HttpSource(baseUrl),
+      // With a baseUrl the worker fetches directly, without a round trip through the main thread.
+      getChunk: baseUrl === null ? rpcChunks(handle) : fetchChunks(baseUrl),
       index: null,
       last: null,
     });
@@ -188,7 +184,7 @@ const ops: { [K in keyof Ops]: Handler<K> } = {
     const extra = ix.manifest.columns.eager.length > 1;
     const missing = extra ? top.filter((x) => !q.eager.has(x.docid)).map((x) => x.docid) : [];
     const [eagerValues, lazy] = await Promise.all([
-      missing.length ? ix.readColumn(DOCS_COLUMNS.eager, missing, ctx) : null,
+      missing.length ? ix.docs.fields("eager", missing, ctx) : null,
       includeLazy && top.length
         ? lazyRows(
             ix,
@@ -197,7 +193,7 @@ const ops: { [K in keyof Ops]: Handler<K> } = {
           )
         : null,
     ]);
-    for (const d of missing) q.eager.set(d, parseJson(eagerValues?.get(d)));
+    for (const d of missing) q.eager.set(d, eagerValues?.get(d) ?? {});
     const hits = top.map((x, i): WireHit => {
       const w: WireHit = { docid: x.docid, tier: x.tier, text: x.text, eager: q.eager.get(x.docid) ?? {} };
       if (lazy) w.lazy = lazy[i]!;

@@ -12,7 +12,14 @@
     "node": true,
     "es2024": true
   },
-  "ignorePatterns": ["**/dist", "tests/.fixture", "examples/*/"],
+  "ignorePatterns": [
+    "**/dist",
+    "tests/.fixture",
+    "examples/*/",
+    "bench/.results",
+    "bench/.indexes",
+    "bench/RESULTS.md"
+  ],
   "rules": {
     "no-await-in-loop": "off",
     "unicorn/no-array-sort": "off",

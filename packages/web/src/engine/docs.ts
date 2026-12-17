@@ -2,14 +2,9 @@
 // Parquet page at a time: a docid → (row group, page) lookup through the column
 // chunk's offset index, then one range request for that page.
 
-import { decompress as zstd } from "fzstd";
 import { type FileMetaData, parquetMetadata, parquetRead, readOffsetIndex } from "hyparquet";
+import { parquetCompressors as compressors } from "./codec.ts";
 import { type Ctx, memo, type RangeFile } from "./io.ts";
-
-/** Decompressors for hyparquet: SNAPPY is built in; ZSTD via fzstd. */
-export const compressors = {
-  ZSTD: (input: Uint8Array, outputLength: number) => zstd(input, new Uint8Array(outputLength)),
-};
 
 type PageLocation = ReturnType<typeof readOffsetIndex>["page_locations"][number];
 
@@ -33,11 +28,14 @@ export class DocsFile {
   private readonly groups: Group[] = [];
   private readonly pageDirs = new Map<string, Promise<PageDir>>();
   private readonly pages = new Map<string, Promise<Page>>();
+  /** Top-level columns of the file. */
+  private readonly columns: string[];
 
   private constructor(
     private readonly file: RangeFile,
     readonly metadata: FileMetaData,
   ) {
+    this.columns = (metadata.row_groups[0]?.columns ?? []).map((c) => c.meta_data?.path_in_schema[0] ?? "");
     let row = 0;
     for (const rg of metadata.row_groups) {
       const rows = Number(rg.num_rows);
@@ -79,8 +77,23 @@ export class DocsFile {
     return chunk;
   }
 
-  /** The page directory of one column chunk, from its offset index. */
+  /**
+   * The page directory of one column chunk, from its offset index. Reading one
+   * column's also reads the next column's (text → eager → lazy) for the row
+   * group: a row group's offset indexes are adjacent in the file, so it comes
+   * in the same request, and the next step (eager rows after verifying texts,
+   * lazy rows after eager ones) needs one round trip less. Not further ahead:
+   * the lazy column's offset index is the biggest, and verifying reads text
+   * pages of many row groups that hold no result.
+   */
   private pageDir(column: string, rg: number, ctx: Ctx): Promise<PageDir> {
+    const dir = this.columnPageDir(column, rg, ctx);
+    const next = this.columns[this.columns.indexOf(column) + 1];
+    if (next !== undefined) this.columnPageDir(next, rg, ctx).catch(() => {});
+    return dir;
+  }
+
+  private columnPageDir(column: string, rg: number, ctx: Ctx): Promise<PageDir> {
     return memo(this.pageDirs, `${column}/${rg}`, async () => {
       const chunk = this.chunk(column, rg);
       if (chunk.offset_index_offset === undefined || chunk.offset_index_length === undefined) {

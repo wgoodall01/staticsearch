@@ -1,13 +1,15 @@
 // Test cases shared by every environment (Bun, Node, browser). Each runner
 // supplies an Env and registers these with its own test framework.
 
-import { type GetChunk, Index, type Result, workerStats } from "@staticsearch/web";
-import { FILES, generate, RECORDS } from "./fixture.ts";
+import { fetchChunks, type GetChunk, Index, type Result, workerStats } from "@staticsearch/web";
+import { FILES, generate, RECORDS, VARIANTS } from "./fixture.ts";
 import { expectedRow, Reference } from "./reference.ts";
 
 export interface Env {
   /** Base URL of the fixture index, served with Range support. */
   indexUrl: string;
+  /** Base URL under which each of VARIANTS is a directory. */
+  variantsUrl: string;
   /** The same files from a server that ignores Range. */
   noRangeUrl: string;
   /** Reads the fixture index without HTTP (fs in Node/Bun; fetch in browsers). */
@@ -165,7 +167,7 @@ export const cases: Case[] = [
     async run(env) {
       const index = new Index({ baseUrl: env.indexUrl });
       const m = await index.info();
-      eq(m.format, "staticsearch/1", "format");
+      eq(m.format, "staticsearch/2", "format");
       eq(m.docs, reference.docs.length, "document count (rows with empty text are skipped)");
       eq(m.build.skippedRows, RECORDS - reference.docs.length, "skipped rows");
       eq(m.build.inputs, FILES, "input files");
@@ -194,6 +196,33 @@ export const cases: Case[] = [
       await index.clear();
     },
   },
+  ...Object.entries(VARIANTS).map(([name, args]): Case => ({
+    name: `index built with ${args.join(" ")} matches a brute-force search`,
+    async run(env) {
+      const index = new Index({ baseUrl: `${env.variantsUrl}${name}/` });
+      const m = await index.info();
+      const store = args.includes("granules") ? "granules" : "parquet";
+      eq(m.store.format, store, "docs store");
+      eq(
+        m.sketch.values,
+        args.includes("--sketch-values") ? Number(args[args.indexOf("--sketch-values") + 1]) : 8,
+        "sketch values",
+      );
+      eq(
+        m.postingsCodec,
+        args.includes("--blob-codec") ? args[args.indexOf("--blob-codec") + 1] : "deflate-raw",
+        "postings codec",
+      );
+      for (const q of QUERIES) await check(index, q, 20, name);
+      for (const q of randomQueries(30)) await check(index, q, 10, `${name} random`);
+      // Lazy columns read separately from the eager ones, for docids already shown.
+      const rs = index.query({ query: "red", limit: 30 });
+      const complete = await rs.complete;
+      for (const r of complete)
+        eq(r.row, expectedRow(byId.get(idOf(r))!, true), `${name}: row of ${idOf(r)}`);
+      await index.clear();
+    },
+  })),
   {
     name: "limits, and growing the limit of the same query",
     async run(env) {
@@ -279,6 +308,32 @@ export const cases: Case[] = [
         ok(c.lo !== undefined && c.hi !== undefined && c.hi > c.lo, `bounded range: ${JSON.stringify(c)}`);
       }
       await index.clear();
+    },
+  },
+  {
+    name: "fetchChunks (the default getChunk) can be wrapped",
+    async run(env) {
+      const fetched = fetchChunks(env.indexUrl);
+      let bytes = 0;
+      const index = new Index({
+        getChunk: async (req) => {
+          const b = await fetched(req);
+          bytes += b.byteLength;
+          return b;
+        },
+      });
+      for (const q of ["red cross", "zen"]) await check(index, q, 20, "fetchChunks");
+      ok(bytes > 0, "bytes counted");
+      const rs = index.query({ query: "habitat" });
+      await rs.complete;
+      const s = await rs.stats;
+      ok(s.bytes > 0, "stats count bytes read through getChunk");
+      await index.clear();
+      await rejects(
+        Promise.resolve(fetchChunks(env.noRangeUrl)({ subpath: "postings.bin", range: { lo: 0, hi: 10 } })),
+        (e) => /Range support/.test(e.message),
+        "fetchChunks refuses a server without Range",
+      );
     },
   },
   {
