@@ -61,16 +61,16 @@ What that costs (measured locally, `bun examples/serve.ts`):
 |---|---|
 | Records | 1,990,059 (28 columns) |
 | Source data | 327 MB as CSV; 141 MB as Parquet (Snappy) |
-| Index | 194 MB: `docs.parquet` 155 MB, `postings.bin` 39 MB, the rest 0.8 MB |
-| Build | 53 s, 1.4 GB peak memory (Node 26, Apple M2 Max) |
-| Opening the index | 63 KB in 3 requests |
-| Typing `salvation army` (prefetch per keystroke, opening included) | 144 KB in 35 requests |
-| Pressing Enter: 20 results with every column | 226 KB in 65 requests, of which 198 KB before the names appear |
+| Index | 199 MB: `docs.bin` 159 MB, `postings.bin` 39 MB, the rest 1.1 MB |
+| Build | 39 s, 1.4 GB peak memory (Node 26, Apple M2 Max) |
+| Opening the index | 43 KB in 2 requests |
+| Typing `salvation army` (prefetch per keystroke, opening included) | 124 KB in 34 requests |
+| Pressing Enter: 20 results with every column | 66 KB in 28 requests |
 
-Other queries, after typing them: `red cross` 354 KB, `habitat for humanity`
-231 KB, `st jude children` 156 KB, `zen` 233 KB. On a slow mobile connection
-(Chrome's Slow 4G: 562 ms per round trip), a cold query takes 5–15 s; see
-[bench/](bench/).
+Other queries, after typing them: `red cross` 136 KB, `habitat for humanity`
+62 KB, `st jude children` 41 KB, `zen` 61 KB. On a slow mobile connection
+(Chrome's Slow 4G: 562 ms per round trip), a cold query takes about 7 s
+(4.5–16 s); see [bench/](bench/).
 
 ## Design
 
@@ -92,7 +92,7 @@ and roll back.
              postings.idx.parquet   ◄──┤            → rank → read rows
              postings.sketch.bin    ◄──┼── HTTP Range requests
              postings.bin           ◄──┤    (or your getChunk)
-             docs store             ◄──┘
+             docs.idx, docs.bin     ◄──┘
 ```
 
 **Matching.** Text is normalized: lowercased, every run of non-letters/digits
@@ -100,16 +100,17 @@ becomes one space. A query is an AND of terms: a document matches if every term
 is a substring of its normalized text. Terms of 3+ characters use the index;
 shorter ones only filter.
 
-**Files.** An index owns a URL prefix:
+**Files.** An index owns a URL prefix. Everything compressed is a zstd frame
+(decoded by [fzstd](https://github.com/101arrowz/fzstd), 3.4 KB gzipped).
 
 | File | Contents | Read |
 |---|---|---|
-| `index.json` | Counts, file sizes, codecs, docs store layout, column layout, sketch parameters, build info. | Whole, at startup |
-| `postings.idx.parquet` | `(trigram, byte_offset)` for every trigram, delta-encoded. | Whole, at startup |
-| `postings.bin` | One posting list per trigram: sorted docids as delta varints, each list its own deflate-raw (or zstd) stream. | One range per list |
-| `postings.sketch.bin` | A bottom-8 sketch (smallest `fmix32(docid)` hashes) per list, fixed stride. Absent with `--sketch-values 0`. | One sketch |
-| `docs.parquet` | The default docs store. One row per document, row number = docid: the text column, plus the other columns packed as JSON (`eager`, `lazy`). 16k-row row groups, 16 KB pages, offset index. | One page per row |
-| `docs.bin` + `docs.idx` | The other docs store (`--store granules`): granules of 128 consecutive docids, each a compressed JSON array of rows; `docs.idx` holds each granule's byte offset. With `--granule-layout columns`, `docs.text.bin`, `docs.eager.bin` and `docs.lazy.bin` instead, sharing one `docs.idx`. | One granule per row; `docs.idx` in 1 KB chunks |
+| `index.json` | Counts, file sizes, granule size, column layout, sketch parameters, build info. | Whole, at startup |
+| `postings.idx.parquet` | `(trigram, byte_offset)` for every trigram, delta-encoded, zstd. | Whole, at startup |
+| `postings.bin` | One posting list per trigram: sorted docids as delta varints, one zstd frame each. | One range per list |
+| `postings.sketch.bin` | A bottom-8 sketch (smallest `fmix32(docid)` hashes) per list, fixed stride. | One sketch per list |
+| `docs.bin` | The documents in granules of 32 consecutive docids, each one zstd frame of a JSON array of rows (every column, by its input name). | One granule per result or candidate |
+| `docs.idx` | Each granule's byte offset in `docs.bin`, as uint32 (uint64 past 4 GB). | 1 KB chunks |
 
 Trigrams come from `" " + normalize(text) + " "`, so word boundaries are trigrams
 too (`" cr"` means a word starts with "cr").
@@ -140,16 +141,17 @@ bytes and no scoring.
    "red cross") give every candidate an optimistic tier. Sketches estimate which
    of those lists are worth fetching.
 4. **Best-first walk.** Candidates are verified in batches in (optimistic tier,
-   docid) order by reading their text pages. A verified hit is held until
+   docid) order by reading their granules. A verified hit is held until
    nothing unverified could outrank it, so the first *n* results are exactly
    the top *n* without verifying every candidate. If verification keeps finding
    worse-than-expected matches, the walk fetches another tier list mid-query.
-5. **Rows.** Eager columns come with the hits; lazy columns load in a second
-   step (`ResultSet.complete`).
+5. **Rows.** A granule holds whole rows, so a hit's row is already loaded once
+   its text is verified. `ResultSet.eager` and `ResultSet.complete` resolve
+   one after the other with no further reads.
 
 **Prefetch.** Called on each keystroke, `prefetch` runs steps 1–3 without
 verifying anything, so by Enter the posting lists are in memory and the query
-pays mostly for docs pages.
+pays mostly for docs granules.
 
 **Caching.** Every range ever fetched stays in the worker (until `clear()`), and
 a later read inside it costs nothing. Reads of one file issued together are
@@ -159,11 +161,11 @@ with `Range`), or yours. Ranged fetches skip the browser's HTTP cache
 (`cache: "no-store"`): Chrome's cache runs one request per URL at a time, so a
 round of reads from one file would take a round trip each.
 
-**Limits.** The docs store dominates query cost: each result costs a text page,
-and with `docs.parquet` each row group touched costs an offset index (about a
-third of the post-Enter bytes). [`bench/`](bench/) compares the docs stores,
-codecs and sketch sizes. Queries need a 3-character term. The index is immutable:
-rebuild to change it.
+**Limits.** Documents dominate query cost: each result, and each candidate
+verified on the way, costs a granule (2.8 KB on average for the IRS data), and
+lookups in `docs.idx` add a chunk per 256 granules touched. [`bench/`](bench/)
+measures the costs and the layouts tried before this one. Queries need a
+3-character term. The index is immutable: rebuild to change it.
 
 ## API Reference
 
@@ -272,11 +274,11 @@ Runs a search and returns at once. Results are every document whose normalized
 text contains every query term, best first. If no term has 3+ characters, the
 result is empty and `stats.plan.searchable` is `false`.
 
-- **`lazy: true`** (default): `eager` resolves once the hits and their eager
-  columns are loaded. The lazy columns are fetched afterwards and arrive in
-  `complete`.
-- **`lazy: false`**: everything is fetched in one step. `eager` and `complete`
-  resolve together, both with full rows.
+- **`lazy: true`** (default): `eager` resolves with the hits and their eager
+  columns, then `complete` with every column. The granules the hits were
+  verified from already hold whole rows, so `complete` costs no further reads.
+- **`lazy: false`**: `eager` and `complete` resolve together, both with full
+  rows.
 - Asking for the same query again with a bigger `limit` continues the previous
   search; the results already found aren't recomputed. So a "show more" button
   is `index.query({ query, limit: shown + 20 })`.
@@ -306,7 +308,7 @@ interface Result<R = Row> {
 
 ```ts
 const rs = index.query({ query: "red cross", limit: 10 });
-show(await rs.eager);     // ~half the bytes: render names now
+show(await rs.eager);     // render names now
 show(await rs.complete);  // fill in the rest
 if (await rs.more) showMoreButton();
 ```
@@ -370,21 +372,7 @@ interface IndexManifest {
   trigrams: number;
   postings: number;
   files: Record<string, number>; // every file of the index → size in bytes
-  postingsCodec: "deflate-raw" | "zstd";
-  store:
-    | { format: "parquet"; file: "docs.parquet"; footer: { offset: number; length: number } }
-    | {
-        format: "granules";
-        granuleSize: number;
-        codec: "deflate-raw" | "zstd";
-        layout: "rows" | "columns";
-        index: "docs.idx"; // row g: granule g's byte offset in each store, in `stores` order
-        offsetBytes: 4 | 8;
-        stores: {
-          name: "rows" | "text" | "eager" | "lazy";
-          data: string; // e.g. "docs.text.bin"
-        }[];
-      };
+  store: { granuleSize: number; offsetBytes: 4 | 8 }; // docs.bin granules; docs.idx entry width
   sketch: { values: number; bytesPerValue: 4; stride: number; empty: number; hash: "murmur3-fmix32(docid)" };
   tokenizer: { normalize: string; pad: string };
   columns: { text: string; eager: string[]; lazy: string[] }; // source column names
@@ -395,7 +383,7 @@ interface IndexManifest {
 ### `index.clear(): Promise<void>`
 
 Drops everything cached for this index in the worker: posting lists, sketches,
-docs pages, the last query's cursor. The `Index` stays usable and refetches what
+docs granules, the last query's cursor. The `Index` stays usable and refetches what
 it needs. When no index has state left, the worker is terminated. Idempotent.
 
 Worker memory is not managed by the JavaScript garbage collector of the page,
@@ -446,15 +434,9 @@ file order, then row order.
 | `-e, --eager <cols>` | none | Comma-separated columns returned with the first results (`ResultSet.eager`), besides the text column. |
 | `-l, --lazy <cols>` | all others | Comma-separated columns loaded after the first results (`ResultSet.complete`). |
 | `-x, --exclude <cols>` | none | Comma-separated columns to leave out of the index. |
-| `--store <format>` | `parquet` | Where documents are stored: `parquet` (`docs.parquet`) or `granules` (`docs.bin` + `docs.idx`). |
-| `--row-group-size <n>` | 16384 | `parquet`: rows per row group. Smaller groups mean smaller offset indexes per query but a bigger footer at startup. |
-| `--page-size <bytes>` | 16384 | `parquet`: target uncompressed page size. A row read costs about one page. |
-| `--granule-size <n>` | 128 | `granules`: documents per granule. A row read costs one granule. |
-| `--granule-layout <l>` | `rows` | `granules`: `rows` keeps each document whole; `columns` stores texts, eager and lazy columns apart, so verifying candidates reads only texts. |
-| `--codec <codec>` | `zstd` | `zstd`, `snappy` or `uncompressed`, for the Parquet files (`docs.parquet`, `postings.idx.parquet`). Snappy makes `docs.parquet` ~1.8× bigger. |
-| `--blob-codec <codec>` | `deflate-raw` | `deflate-raw` or `zstd`, for posting lists and granules. |
-| `--zstd-level <n>` | 9 | zstd level, 1–22, wherever zstd is used. The postings directory always gets at least 19. |
-| `--sketch-values <n>` | 8 | Hashes per posting-list sketch, 0–64. More hashes give the planner better estimates, at 4 bytes per value per trigram; 0 means no sketches. |
+| `--granule-size <n>` | 32 | Documents per granule of `docs.bin`. Reading a row costs its whole granule; smaller granules compress worse. |
+| `--zstd-level <n>` | 9 | zstd level, 1–22, of posting lists and granules. The postings directory always gets at least 19. Level 19 makes queries ~4% smaller and the build ~3× slower. |
+| `--sketch-values <n>` | 8 | Hashes per posting-list sketch, 1–64. More hashes give the planner better estimates, at 4 bytes per value per trigram. |
 | `-q, --quiet` | | Print nothing but errors. |
 | `-h, --help` | | Show help. |
 | `-v, --version` | | Show the version. |
@@ -486,8 +468,7 @@ const manifest = await buildIndex({
 });
 ```
 
-`buildIndex` takes the CLI's options in camelCase (`store`, `rowGroupSize`,
-`pageSize`, `granuleSize`, `granuleLayout`, `codec`, `blobCodec`, `zstdLevel`,
+`buildIndex` takes the CLI's options in camelCase (`granuleSize`, `zstdLevel`,
 `sketchValues`, `exclude`, `lazy`) and returns the `IndexManifest` it
 wrote to `index.json`.
 
@@ -502,12 +483,13 @@ bun run lint && bun run typecheck
 ```
 
 The tests check every query's results against a brute-force search of the
-fixture, for the default index and for indexes built with the other docs
-stores, codecs and sketch sizes; and the CLI's error handling and codecs
-(`tests/cli-cases.ts`, Bun and Node only). CI runs them on every pull request (`.github/workflows/ci.yml`), and
+fixture, for the default index and for indexes built with other granule
+sizes, zstd levels and sketch sizes; and the CLI's error handling
+(`tests/cli-cases.ts`, Bun and Node only). CI runs them on every pull request
+(`.github/workflows/ci.yml`), and
 builds and packs both packages on every commit to `main` (`build.yml`).
 `bun run test:web` uses Playwright's Chromium (`bunx playwright install chromium`);
 set `PW_CHANNEL=chrome` to use an installed Chrome instead.
 
-[`bench/`](bench/README.md) measures what queries read (bytes and round trips)
-on the 2M-record dataset, across index layouts.
+[`bench/`](bench/README.md) measures what queries read (bytes, requests and
+round trips) on the 2M-record dataset, across the tuning options.

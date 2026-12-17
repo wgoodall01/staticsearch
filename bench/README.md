@@ -37,21 +37,19 @@ Results: [RESULTS.md](RESULTS.md); the time model checked against Chrome:
 
 ## Variants
 
-[variants.ts](variants.ts) lists them: the CLI's defaults, plus
+[variants.ts](variants.ts) lists them: the CLI's defaults (32-row granules,
+zstd 9, 8-value sketches), and each tuning option moved: `--sketch-values` 4
+and 16, `--granule-size` 16, 64 and 128, `--zstd-level` 19.
 
-| Study | Variants |
-|---|---|
-| Sketches | `--sketch-values 0` (none), `4`, `12` (default 8) |
-| Docs store | `--store granules`: 128-row granules, whole rows or columns apart |
-| Granule size | 32, 64 and 256 rows |
-| Codecs | deflate-raw only (granules, uncompressed directory: no zstd decoder needed); zstd only (`--blob-codec zstd`) |
-| zstd level | `--zstd-level 19` and `22` (default 9) |
+[history/](history/) keeps the study that chose those defaults, over layouts
+since removed: docs.parquet (the old docs store), deflate-raw, texts stored
+apart from the other columns, no sketches, compression dictionaries.
 
 ## Running
 
 ```sh
 bun run build
-bun bench/build.ts path/to/eob.parquet   # → bench/.indexes/<variant>/ (~200 MB each; --jobs N, --force)
+bun bench/build.ts path/to/eob.parquet   # → bench/.indexes/<variant>/ (~210 MB each; --jobs N, --force)
 bun bench/run.ts                         # → bench/.results/<variant>.json (variant names to run a subset)
 bun bench/report.ts                      # → bench/RESULTS.md
 bun bench/chrome.ts [variant...]         # timed in Chrome on Slow 4G, against the model

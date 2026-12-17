@@ -19,41 +19,16 @@ export interface FixtureRecord {
 }
 
 /** CLI options the fixture index is built with. */
-export const BUILD_ARGS = [
-  "--text",
-  "name",
-  "--eager",
-  "city,state",
-  "--exclude",
-  "secret",
-  "--row-group-size",
-  "2048",
-  "--page-size",
-  "4096",
-];
+export const BUILD_ARGS = ["--text", "name", "--eager", "city,state", "--exclude", "secret"];
 
 /**
- * More indexes of the same records, built with BUILD_ARGS plus these options:
- * every other document store, codec and sketch setting. Each must return the
- * same results as the default index. Odd granule sizes make granules straddle
- * the .idx read chunks.
+ * More indexes of the same records, built with BUILD_ARGS plus these options.
+ * Each must return the same results as the default index.
  */
 export const VARIANTS: Record<string, string[]> = {
-  "granules-rows": ["--store", "granules", "--granule-size", "64"],
-  "granules-columns-zstd": [
-    "--store",
-    "granules",
-    "--granule-layout",
-    "columns",
-    "--granule-size",
-    "50",
-    "--blob-codec",
-    "zstd",
-    "--zstd-level",
-    "19",
-  ],
-  "no-sketches": ["--sketch-values", "0"],
-  "sketch-4-snappy-zstd": ["--sketch-values", "4", "--codec", "snappy", "--blob-codec", "zstd"],
+  "granule-size-50-zstd-19": ["--granule-size", "50", "--zstd-level", "19"],
+  "granule-size-1-sketch-1": ["--granule-size", "1", "--sketch-values", "1"],
+  "sketch-4": ["--sketch-values", "4"],
 };
 
 export const EAGER_COLUMNS = ["name", "city", "state"];

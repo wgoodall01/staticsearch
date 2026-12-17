@@ -1,90 +1,41 @@
-// Index builds the benchmark compares. Each is the CLI's defaults plus `args`,
-// over the same input, with the same column layout (BASE_ARGS).
-
-export const BASE_ARGS = ["--text", "NAME", "--eager", "CITY,STATE"];
+// The index variants the benchmark builds: the CLI's defaults, and each tuning
+// option moved away from them. Every variant indexes the same data with the
+// same columns, so results must match the baseline's exactly.
 
 export interface Variant {
   name: string;
-  /** Which comparison it belongs to. */
-  study: "baseline" | "sketches" | "docs store" | "granule size" | "codecs" | "zstd level";
+  study: "baseline" | "sketches" | "granule size" | "zstd level";
   description: string;
+  /** CLI options besides input, --out and BASE_ARGS. */
   args: string[];
 }
+
+/** The quickstart's columns: search NAME, show CITY and STATE first. */
+export const BASE_ARGS = ["--text", "NAME", "--eager", "CITY,STATE"];
 
 export const VARIANTS: Variant[] = [
   {
     name: "baseline",
     study: "baseline",
-    description: "defaults: docs.parquet (zstd 9), deflate-raw posting lists, 8-value sketches",
+    description: "defaults: 32-row granules, zstd 9, 8-value sketches",
     args: [],
   },
-
-  { name: "sketch-0", study: "sketches", description: "no sketches", args: ["--sketch-values", "0"] },
-  { name: "sketch-4", study: "sketches", description: "4-value sketches", args: ["--sketch-values", "4"] },
-  { name: "sketch-12", study: "sketches", description: "12-value sketches", args: ["--sketch-values", "12"] },
-
-  {
-    name: "granules-rows-128",
-    study: "docs store",
-    description: "granules of 128 whole rows, deflate-raw",
-    args: ["--store", "granules", "--granule-size", "128"],
-  },
-  {
-    name: "granules-columns-128",
-    study: "docs store",
-    description: "granules of 128, text / eager / lazy stored apart, deflate-raw",
-    args: ["--store", "granules", "--granule-layout", "columns", "--granule-size", "128"],
-  },
-
-  ...[32, 64, 256].map((n): Variant => ({
-    name: `granules-columns-${n}`,
-    study: "granule size",
-    description: `granules of ${n}, text / eager / lazy stored apart, deflate-raw`,
-    args: ["--store", "granules", "--granule-layout", "columns", "--granule-size", String(n)],
+  ...[4, 16].map((k): Variant => ({
+    name: `sketch-${k}`,
+    study: "sketches",
+    description: `${k}-value sketches`,
+    args: ["--sketch-values", String(k)],
   })),
-  {
-    name: "granules-rows-32",
+  ...[16, 64, 128].map((n): Variant => ({
+    name: `granules-${n}`,
     study: "granule size",
-    description: "granules of 32 whole rows, deflate-raw",
-    args: ["--store", "granules", "--granule-size", "32"],
-  },
-
-  {
-    name: "deflate-only",
-    study: "codecs",
-    description:
-      "no zstd anywhere: granules of 128 rows and posting lists deflate-raw, directory uncompressed",
-    args: ["--store", "granules", "--granule-size", "128", "--codec", "uncompressed"],
-  },
-  {
-    name: "zstd-only",
-    study: "codecs",
-    description: "no deflate-raw anywhere: docs.parquet and posting lists zstd 9",
-    args: ["--blob-codec", "zstd"],
-  },
-  {
-    name: "zstd-only-granules",
-    study: "codecs",
-    description: "granules of 128 rows and posting lists, zstd 9",
-    args: ["--store", "granules", "--granule-size", "128", "--blob-codec", "zstd"],
-  },
-
+    description: `${n}-row granules`,
+    args: ["--granule-size", String(n)],
+  })),
   {
     name: "zstd-19",
     study: "zstd level",
-    description: "docs.parquet at zstd 19",
+    description: "zstd 19",
     args: ["--zstd-level", "19"],
-  },
-  {
-    name: "zstd-22",
-    study: "zstd level",
-    description: "docs.parquet at zstd 22",
-    args: ["--zstd-level", "22"],
-  },
-  {
-    name: "zstd-only-granules-19",
-    study: "zstd level",
-    description: "granules of 128 rows and posting lists, zstd 19",
-    args: ["--store", "granules", "--granule-size", "128", "--blob-codec", "zstd", "--zstd-level", "19"],
   },
 ];

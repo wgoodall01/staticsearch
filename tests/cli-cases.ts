@@ -6,11 +6,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Index } from "@staticsearch/web";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { type Case, eq, ok } from "./cases.ts";
-import { BUILD_ARGS } from "./fixture.ts";
-import { fsGetChunk } from "./local.ts";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(root, "packages", "cli", "dist", "cli.js");
@@ -50,7 +47,7 @@ export const cliCases: Case[] = [
     async run() {
       const help = await cli("--help");
       eq(help.code, 0, "--help exit code");
-      ok(help.stdout.includes("Usage:") && help.stdout.includes("--row-group-size"), "--help text");
+      ok(help.stdout.includes("Usage:") && help.stdout.includes("--granule-size"), "--help text");
       const { version } = JSON.parse(await readFile(path.join(root, "packages/cli/package.json"), "utf8"));
       eq((await cli("--version")).stdout.trim(), version, "--version");
     },
@@ -67,24 +64,10 @@ export const cliCases: Case[] = [
       );
       expectFailure(await cli(path.join(DATA, "*.parquet"), "-o", "x"), 2, /--text is required/, "no --text");
       expectFailure(await cli("--bogus"), 2, /bogus/, "unknown option");
-      expectFailure(
-        await cli("a.parquet", "-o", "x", "-t", "n", "--codec", "lz4"),
-        2,
-        /--codec/,
-        "bad codec",
-      );
-      expectFailure(
-        await cli("a.parquet", "-o", "x", "-t", "n", "--page-size", "0"),
-        2,
-        /positive integer/,
-        "bad size",
-      );
       for (const [flag, value, why] of [
-        ["--store", "sqlite", /--store must be parquet, granules/],
-        ["--granule-layout", "diagonal", /--granule-layout must be rows, columns/],
-        ["--blob-codec", "brotli", /--blob-codec must be deflate-raw, zstd/],
         ["--zstd-level", "23", /--zstd-level must be an integer from 1 to 22/],
-        ["--sketch-values", "65", /--sketch-values must be an integer from 0 to 64/],
+        ["--sketch-values", "0", /--sketch-values must be an integer from 1 to 64/],
+        ["--sketch-values", "65", /--sketch-values must be an integer from 1 to 64/],
         ["--granule-size", "0", /--granule-size must be a positive integer/],
       ] as const) {
         expectFailure(await cli("a.parquet", "-o", "x", "-t", "n", flag, value), 2, why, `bad ${flag}`);
@@ -144,26 +127,6 @@ export const cliCases: Case[] = [
           "not Parquet",
         );
       });
-    },
-  },
-  {
-    name: "cli: snappy and uncompressed indexes return the same results",
-    async run() {
-      const reference = new Index({ getChunk: fsGetChunk });
-      const queries = ["red cross", "zen", "st jude", "日本語"];
-      const want = await Promise.all(queries.map((query) => reference.query({ query, limit: 30 }).complete));
-      await reference.clear();
-      for (const codec of ["snappy", "uncompressed"]) {
-        await withTmp(async (out) => {
-          const r = await cli(path.join(DATA, "*.parquet"), "-o", out, "--codec", codec, "-q", ...BUILD_ARGS);
-          eq(r.code, 0, `${codec} build (stderr: ${r.stderr})`);
-          const index = new Index({ getChunk: (req) => fsGetChunk(req, out) });
-          for (const [i, query] of queries.entries()) {
-            eq(await index.query({ query, limit: 30 }).complete, want[i], `${codec}: results for ${query}`);
-          }
-          await index.clear();
-        });
-      }
     },
   },
 ];

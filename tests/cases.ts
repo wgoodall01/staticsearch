@@ -161,6 +161,11 @@ async function check(index: Index, query: string, limit: number, label: string):
 
 // ------------------------------------------------------------------ cases
 
+/** A numeric CLI option's value in `args`, or `otherwise`. */
+function flagValue(args: readonly string[], flag: string, otherwise: number): number {
+  return args.includes(flag) ? Number(args[args.indexOf(flag) + 1]) : otherwise;
+}
+
 export const cases: Case[] = [
   {
     name: "info() describes the index",
@@ -201,18 +206,8 @@ export const cases: Case[] = [
     async run(env) {
       const index = new Index({ baseUrl: `${env.variantsUrl}${name}/` });
       const m = await index.info();
-      const store = args.includes("granules") ? "granules" : "parquet";
-      eq(m.store.format, store, "docs store");
-      eq(
-        m.sketch.values,
-        args.includes("--sketch-values") ? Number(args[args.indexOf("--sketch-values") + 1]) : 8,
-        "sketch values",
-      );
-      eq(
-        m.postingsCodec,
-        args.includes("--blob-codec") ? args[args.indexOf("--blob-codec") + 1] : "deflate-raw",
-        "postings codec",
-      );
+      eq(m.store.granuleSize, flagValue(args, "--granule-size", 32), "granule size");
+      eq(m.sketch.values, flagValue(args, "--sketch-values", 8), "sketch values");
       for (const q of QUERIES) await check(index, q, 20, name);
       for (const q of randomQueries(30)) await check(index, q, 10, `${name} random`);
       // Lazy columns read separately from the eager ones, for docids already shown.
@@ -259,7 +254,7 @@ export const cases: Case[] = [
         eq(r.match, ["phrase", "phrase-start", "word-starts", "substring"][r.tier], "match name");
       }
       const stats = await rs.stats;
-      ok(stats.lazy.bytes > 0, "lazy columns were fetched separately");
+      eq(stats.lazy.bytes, 0, "lazy columns come in the granules the eager rows were read from");
       ok(stats.bytes >= stats.lazy.bytes, "totals include lazy");
       ok(stats.ms.complete >= stats.ms.eager, "timings");
       ok(stats.plan.candidates >= complete.length, "plan candidates");
@@ -299,7 +294,8 @@ export const cases: Case[] = [
         "postings.idx.parquet",
         "postings.bin",
         "postings.sketch.bin",
-        "docs.parquet",
+        "docs.idx",
+        "docs.bin",
       ]) {
         ok(files.has(f), `read ${f}`);
       }

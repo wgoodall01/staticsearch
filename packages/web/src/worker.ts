@@ -2,7 +2,7 @@
 // worker_threads worker; either way it speaks the protocol in protocol.ts.
 //
 // The worker holds every index's state, keyed by handle: the opened index
-// (directory, docs footer), every posting list, sketch and docs page fetched so
+// (its postings directory), every posting list, sketch and docs granule fetched so
 // far, and the cursor of the handle's last query (so asking the same query for
 // more results continues where it left off). `clear` drops a handle's state.
 

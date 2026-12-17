@@ -36,9 +36,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: { queries: { type: "string" } },
 });
-const variants = positionals.length
-  ? positionals
-  : ["baseline", "granules-rows-128-dict", "granules-columns-128-dict"];
+const variants = positionals.length ? positionals : ["baseline", "granules-128"];
 const n = Number(values.queries ?? 8);
 // An even spread over the query groups.
 const queries = Array.from({ length: n }, (_, i) => QUERIES[Math.floor((i * QUERIES.length) / n)]!.query);

@@ -296,7 +296,7 @@ export class Index<R extends Row = Row> {
   }
 
   /**
-   * Drop everything cached for this index in the worker (posting lists, pages,
+   * Drop everything cached for this index in the worker (posting lists, granules,
    * the last query's cursor). The Index stays usable and refetches what it needs.
    * Called automatically when the Index is garbage-collected.
    */

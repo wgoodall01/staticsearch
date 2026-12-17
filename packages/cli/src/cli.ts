@@ -2,15 +2,7 @@
 // staticsearch: build a search index from Parquet files.
 
 import { parseArgs } from "node:util";
-import {
-  BLOB_CODECS,
-  type BuildOptions,
-  buildIndex,
-  CODECS,
-  DEFAULTS,
-  GRANULE_LAYOUTS,
-  STORE_FORMATS,
-} from "./build.ts";
+import { type BuildOptions, buildIndex, DEFAULTS } from "./build.ts";
 
 declare const STATICSEARCH_VERSION: string;
 const version = typeof STATICSEARCH_VERSION === "string" ? STATICSEARCH_VERSION : "dev";
@@ -35,24 +27,12 @@ Columns:
                              results. Default: every other column.
   -x, --exclude <cols>       Comma-separated columns to leave out of the index.
 
-Document store:
-      --store <format>       parquet | granules (default ${DEFAULTS.store}).
-      --row-group-size <n>   parquet: rows per row group (default ${DEFAULTS.rowGroupSize}).
-      --page-size <bytes>    parquet: target page size, uncompressed
-                             (default ${DEFAULTS.pageSize}).
-      --granule-size <n>     granules: documents per granule (default ${DEFAULTS.granuleSize}).
-      --granule-layout <l>   granules: rows (whole documents together) | columns
-                             (text, eager, lazy apart) (default ${DEFAULTS.granuleLayout}).
-
-Compression:
-      --codec <codec>        Parquet files: zstd | snappy | uncompressed
-                             (default ${DEFAULTS.codec}).
-      --blob-codec <codec>   Posting lists and granules: deflate-raw | zstd
-                             (default ${DEFAULTS.blobCodec}).
-      --zstd-level <n>       zstd level, 1-22, wherever zstd is used (default ${DEFAULTS.zstdLevel}).
-
-Planner:
-      --sketch-values <n>    Hashes per posting-list sketch; 0 for none
+Tuning:
+      --granule-size <n>     Documents per granule of docs.bin: each result
+                             fetches one (default ${DEFAULTS.granuleSize}).
+      --zstd-level <n>       zstd level, 1-22, of posting lists and granules
+                             (default ${DEFAULTS.zstdLevel}).
+      --sketch-values <n>    Hashes per posting-list sketch, 1-64
                              (default ${DEFAULTS.sketchValues}).
 
 Other:
@@ -90,14 +70,6 @@ function int(
   return n;
 }
 
-function choice<T extends string>(name: string, v: string | undefined, allowed: readonly T[]): T | undefined {
-  if (v === undefined) return undefined;
-  if (!(allowed as readonly string[]).includes(v)) {
-    throw new UsageError(`--${name} must be ${allowed.join(", ")} (got ${JSON.stringify(v)})`);
-  }
-  return v as T;
-}
-
 class UsageError extends Error {}
 
 function fmtBytes(n: number): string {
@@ -130,10 +102,6 @@ async function main(argv: string[]): Promise<number> {
     if (!v.out) throw new UsageError("--out is required");
     if (!v.text) throw new UsageError("--text is required");
     const log = v.quiet ? undefined : (m: string) => console.error(m);
-    const codec = choice("codec", v.codec, CODECS);
-    const blobCodec = choice("blob-codec", v["blob-codec"], BLOB_CODECS);
-    const store = choice("store", v.store, STORE_FORMATS);
-    const granuleLayout = choice("granule-layout", v["granule-layout"], GRANULE_LAYOUTS);
     const opts: BuildOptions = {
       inputs: positionals,
       out: v.out,
@@ -141,17 +109,11 @@ async function main(argv: string[]): Promise<number> {
       ...(v.eager !== undefined && { eager: list(v.eager)! }),
       ...(v.lazy !== undefined && { lazy: list(v.lazy)! }),
       ...(v.exclude !== undefined && { exclude: list(v.exclude)! }),
-      ...(v["row-group-size"] !== undefined && { rowGroupSize: int("row-group-size", v["row-group-size"])! }),
-      ...(v["page-size"] !== undefined && { pageSize: int("page-size", v["page-size"])! }),
       ...(v["granule-size"] !== undefined && { granuleSize: int("granule-size", v["granule-size"])! }),
       ...(v["sketch-values"] !== undefined && {
-        sketchValues: int("sketch-values", v["sketch-values"], 0, 64)!,
+        sketchValues: int("sketch-values", v["sketch-values"], 1, 64)!,
       }),
       ...(v["zstd-level"] !== undefined && { zstdLevel: int("zstd-level", v["zstd-level"], 1, 22)! }),
-      ...(codec !== undefined && { codec }),
-      ...(blobCodec !== undefined && { blobCodec }),
-      ...(store !== undefined && { store }),
-      ...(granuleLayout !== undefined && { granuleLayout }),
       ...(log && { log }),
     };
     const m = await buildIndex(opts);
@@ -180,13 +142,7 @@ function parse(argv: string[]) {
       eager: { type: "string", short: "e" },
       lazy: { type: "string", short: "l" },
       exclude: { type: "string", short: "x" },
-      "row-group-size": { type: "string" },
-      "page-size": { type: "string" },
-      store: { type: "string" },
       "granule-size": { type: "string" },
-      "granule-layout": { type: "string" },
-      codec: { type: "string" },
-      "blob-codec": { type: "string" },
       "zstd-level": { type: "string" },
       "sketch-values": { type: "string" },
       quiet: { type: "boolean", short: "q" },
