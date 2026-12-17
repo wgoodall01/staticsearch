@@ -21,6 +21,7 @@ import {
   type ColumnLayout,
   codePointLength,
   encodeDeltaVarint,
+  encodeDirectory,
   type DocsStoreLayout,
   FORMAT,
   type IndexManifest,
@@ -29,7 +30,6 @@ import {
   toJsonValue,
   trigrams,
 } from "@staticsearch/web/format";
-import { parquetWriteBuffer } from "hyparquet-writer";
 import { type InputColumn, openInputs, readRowGroups, resolveInputs } from "./input.ts";
 
 export interface BuildOptions {
@@ -129,7 +129,7 @@ export async function buildIndex(options: BuildOptions): Promise<IndexManifest> 
       texts,
       order,
       { k: sketchValues, zstdLevel },
-      { bin: tmp("postings.bin"), sketch: tmp("postings.sketch.bin"), idx: tmp("postings.idx.parquet") },
+      { bin: tmp("postings.bin"), sketch: tmp("postings.sketch.bin"), dir: tmp("postings.dir") },
     );
     log(`${postings.trigrams.toLocaleString()} trigrams, ${postings.postings.toLocaleString()} postings`);
 
@@ -236,7 +236,7 @@ function writePostings(
   texts: readonly string[],
   order: Uint32Array,
   opts: { k: number; zstdLevel: number },
-  out: { bin: string; sketch: string; idx: string },
+  out: { bin: string; sketch: string; dir: string },
 ): { trigrams: number; postings: number } {
   const { k } = opts;
   // Two passes over the documents: count each trigram's postings, then fill one
@@ -264,50 +264,27 @@ function writePostings(
 
   const sorted = [...ids.keys()].sort(compareStrings);
   const sketch = new DataView(new ArrayBuffer(sorted.length * k * 4));
-  const offsets: number[] = [];
+  const sizes = new Float64Array(sorted.length);
   const fd = openSync(out.bin, "w");
-  let offset = 0;
   try {
     sorted.forEach((tri, row) => {
       const id = ids.get(tri)!;
       const list = flat.subarray(start[id]!, start[id + 1]!);
       const blob = zstd(encodeDeltaVarint(list), opts.zstdLevel);
       writeSync(fd, blob);
-      offsets.push(offset);
-      offset += blob.length;
+      sizes[row] = blob.length;
       const hashes = bottomK(list, k);
       for (let i = 0; i < k; i++) sketch.setUint32((row * k + i) * 4, hashes[i] ?? SKETCH_EMPTY, true);
     });
   } finally {
     closeSync(fd);
   }
-  offsets.push(offset);
   writeFileSyncAll(out.sketch, new Uint8Array(sketch.buffer));
 
-  // The directory: (trigram, byte_offset) + a sentinel row closing the last list.
-  // Loaded whole at startup, so it gets delta encodings (sorted strings share
-  // prefixes; offsets increase) and the strongest compression: ~2.5x smaller.
-  const wide = offset >= 2 ** 31;
-  const delta = { encoding: "DELTA_BINARY_PACKED", nullable: false } as const;
-  const idx = parquetWriteBuffer({
-    codec: "ZSTD",
-    compressors: { ZSTD: (input: Uint8Array) => zstd(input, Math.max(opts.zstdLevel, DIRECTORY_ZSTD_LEVEL)) },
-    columnData: [
-      {
-        name: "trigram",
-        data: [...sorted, null],
-        type: "STRING",
-        nullable: true,
-        encoding: "DELTA_BYTE_ARRAY",
-      },
-      wide
-        ? { name: "byte_offset", data: BigInt64Array.from(offsets, BigInt), type: "INT64", ...delta }
-        : { name: "byte_offset", data: Int32Array.from(offsets), type: "INT32", ...delta },
-    ],
-    rowGroupSize: offsets.length,
-    statistics: false,
-  });
-  writeFileSyncAll(out.idx, new Uint8Array(idx));
+  // The directory: every trigram and its list's size. Loaded whole at startup,
+  // so it gets the strongest compression.
+  const dir = encodeDirectory(sorted, sizes);
+  writeFileSyncAll(out.dir, zstd(dir, Math.max(opts.zstdLevel, DIRECTORY_ZSTD_LEVEL)));
   return { trigrams: sorted.length, postings: total };
 }
 

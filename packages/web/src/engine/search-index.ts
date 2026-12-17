@@ -12,11 +12,11 @@
 // fetched when the verification work it's expected to save costs more bytes
 // than the list itself.
 
-import { parquetRead } from "hyparquet";
 import { asBytes, type GetChunk } from "../chunks.ts";
 import {
   boundaryTrigrams,
   decodeDeltaVarint,
+  decodeDirectory,
   FORMAT,
   fmix32,
   type IndexManifest,
@@ -26,7 +26,7 @@ import {
   trigrams,
 } from "../format.ts";
 import type { PlannedList, QueryPlan } from "../protocol.ts";
-import { decompress, parquetCompressors as compressors } from "./codec.ts";
+import { decompress } from "./codec.ts";
 import { Cursor, type TierFilter } from "./cursor.ts";
 import { type Ctx, memo, RangeFile } from "./io.ts";
 import { DocsStore } from "./store.ts";
@@ -104,8 +104,8 @@ export class SearchIndex {
       if (size === undefined) throw new Error(`staticsearch: index.json lists no file "${name}"`);
       return new RangeFile(getChunk, name, size);
     };
-    const idxFile = file("postings.idx.parquet");
-    const directory = await idxFile.slice(0, idxFile.size, ctx, "postings directory").then(readDirectory);
+    const dirFile = file("postings.dir");
+    const directory = readDirectory(await dirFile.slice(0, dirFile.size, ctx, "postings directory"));
     const docs = new DocsStore(
       manifest.store,
       manifest.columns,
@@ -356,25 +356,12 @@ export class SearchIndex {
   }
 }
 
-/** Parse postings.idx.parquet: (trigram, byte_offset) rows plus a final sentinel. */
-async function readDirectory(bytes: Uint8Array): Promise<Map<string, DirEntry>> {
-  const file = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  const cols: Record<string, unknown[]> = { trigram: [], byte_offset: [] };
-  await parquetRead({
-    file,
-    compressors,
-    columns: ["trigram", "byte_offset"],
-    onChunk: ({ columnName, columnData }) => {
-      const out = cols[columnName]!;
-      const data = columnData as ArrayLike<unknown>;
-      for (let i = 0; i < data.length; i++) out.push(data[i]);
-    },
-  });
-  const tri = cols["trigram"]!;
-  const off = cols["byte_offset"]!.map(Number);
+/** Parse postings.dir into a lookup by trigram. */
+function readDirectory(bytes: Uint8Array): Map<string, DirEntry> {
+  const { trigrams: tris, offsets } = decodeDirectory(decompress(bytes));
   const dir = new Map<string, DirEntry>();
-  for (let i = 0; i + 1 < tri.length; i++) {
-    dir.set(tri[i] as string, { row: i, offset: off[i]!, length: off[i + 1]! - off[i]! });
+  for (let i = 0; i < tris.length; i++) {
+    dir.set(tris[i]!, { row: i, offset: offsets[i]!, length: offsets[i + 1]! - offsets[i]! });
   }
   return dir;
 }

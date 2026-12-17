@@ -9,10 +9,10 @@
  *
  *   index.json            {@link IndexManifest}: counts, file sizes, columns,
  *                         sketch parameters, build info.
- *   postings.idx.parquet  (trigram STRING, byte_offset INT32|INT64), sorted by
- *                         trigram, plus a final sentinel row (trigram NULL,
- *                         byte_offset = size of postings.bin). Row N's posting
- *                         list is postings.bin bytes [offset N, offset N+1).
+ *   postings.dir          the postings directory: every trigram, sorted, and
+ *                         the size of its posting list, as one zstd frame (see
+ *                         {@link encodeDirectory}). Row N's posting list
+ *                         follows row N-1's in postings.bin.
  *   postings.bin          every posting list, concatenated: each one zstd frame
  *                         of delta-varint docids.
  *   postings.sketch.bin   fixed stride: row N's bottom-k sketch, the k smallest
@@ -25,11 +25,11 @@
  */
 
 /**
- * Version tag written to and checked in index.json. staticsearch/2 stores
- * documents in zstd granules (docs.bin) instead of docs.parquet, and posting
- * lists as zstd instead of deflate-raw.
+ * Version tag written to and checked in index.json. staticsearch/3 replaces
+ * staticsearch/2's postings.idx.parquet with postings.dir, and lists columns as
+ * { text, stored }.
  */
-export const FORMAT = "staticsearch/2";
+export const FORMAT = "staticsearch/3";
 
 /** Shortest term (in code points) that has trigrams, so can use the index. */
 export const MIN_TERM_LENGTH = 3;
@@ -154,6 +154,148 @@ export function bottomK(ids: Iterable<number>, k: number): number[] {
   }
   return out;
 }
+
+// ------------------------------------------------------------------ postings directory
+
+/** The postings directory: trigram N's posting list is postings.bin bytes [offsets[N], offsets[N+1]). */
+export interface Directory {
+  /** Sorted by UTF-16 code units. */
+  trigrams: string[];
+  /** One more than there are trigrams; the last is postings.bin's size. */
+  offsets: Float64Array;
+}
+
+/**
+ * The directory's bytes, before zstd: LEB128 varints in columns, which compress
+ * better than rows. Trigrams are front-coded in UTF-16 code units (never
+ * splitting a surrogate pair), so the suffixes decode as one UTF-8 string.
+ *
+ *   n                      trigram count
+ *   shared × n             code units of trigram N shared with trigram N-1
+ *   suffixLength × n       code units of trigram N after those
+ *   suffixBytes            byte length of the next field
+ *   suffixes               the suffixes, concatenated, as UTF-8
+ *   size × n               trigram N's posting list size in bytes
+ */
+export function encodeDirectory(tris: readonly string[], sizes: ArrayLike<number>): Uint8Array {
+  const shared: number[] = [];
+  const suffixes: string[] = [];
+  let prev = "";
+  for (const t of tris) {
+    let k = 0;
+    while (k < t.length && k < prev.length && t.charCodeAt(k) === prev.charCodeAt(k)) k++;
+    if (k > 0 && isHighSurrogate(t.charCodeAt(k - 1))) k--; // keep pairs whole
+    shared.push(k);
+    suffixes.push(t.slice(k));
+    prev = t;
+  }
+  const text = new TextEncoder().encode(suffixes.join(""));
+  const w = new VarintWriter();
+  w.put(tris.length);
+  for (const x of shared) w.put(x);
+  for (const x of suffixes) w.put(x.length);
+  w.put(text.length);
+  w.bytes(text);
+  for (let i = 0; i < sizes.length; i++) w.put(sizes[i]!);
+  return w.finish();
+}
+
+/** Inverse of {@link encodeDirectory}. */
+export function decodeDirectory(bytes: Uint8Array): Directory {
+  const r = new VarintReader(bytes);
+  const n = r.get();
+  const shared = r.array(n);
+  const suffixLength = r.array(n);
+  const textBytes = r.get();
+  const textAt = r.skip(textBytes);
+  const text = new TextDecoder().decode(bytes.subarray(textAt, textAt + textBytes));
+  const tris: string[] = [];
+  let prev = "";
+  for (let i = 0, at = 0; i < n; i++) {
+    if (shared[i]! > prev.length) throw new Error("corrupt postings directory");
+    prev = prev.slice(0, shared[i]!) + text.slice(at, at + suffixLength[i]!);
+    at += suffixLength[i]!;
+    tris.push(prev);
+  }
+  const offsets = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) offsets[i + 1] = offsets[i]! + r.get();
+  if (!r.done()) throw new Error("corrupt postings directory: trailing bytes");
+  return { trigrams: tris, offsets };
+}
+
+function isHighSurrogate(c: number): boolean {
+  return c >= 0xd800 && c <= 0xdbff;
+}
+
+class VarintWriter {
+  private buf = new Uint8Array(1 << 16);
+  private o = 0;
+
+  private room(n: number): void {
+    if (this.o + n <= this.buf.length) return;
+    const next = new Uint8Array(Math.max(this.buf.length * 2, this.o + n));
+    next.set(this.buf.subarray(0, this.o));
+    this.buf = next;
+  }
+
+  put(v: number): void {
+    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(`varint out of range: ${v}`);
+    this.room(8);
+    while (v >= 0x80) {
+      this.buf[this.o++] = (v % 0x80) | 0x80;
+      v = Math.floor(v / 0x80);
+    }
+    this.buf[this.o++] = v;
+  }
+
+  bytes(b: Uint8Array): void {
+    this.room(b.length);
+    this.buf.set(b, this.o);
+    this.o += b.length;
+  }
+
+  finish(): Uint8Array {
+    return this.buf.slice(0, this.o);
+  }
+}
+
+class VarintReader {
+  private i = 0;
+  constructor(private readonly b: Uint8Array) {}
+
+  get(): number {
+    let v = 0;
+    let scale = 1;
+    let x: number;
+    do {
+      if (this.i >= this.b.length) throw new Error("corrupt postings directory: truncated");
+      x = this.b[this.i++]!;
+      v += (x & 0x7f) * scale;
+      scale *= 0x80;
+    } while (x & 0x80);
+    return v;
+  }
+
+  array(n: number): number[] {
+    const out: number[] = [];
+    for (let k = 0; k < n; k++) out.push(this.get());
+    return out;
+  }
+
+  /** Skip n raw bytes; returns where they start. */
+  skip(n: number): number {
+    const at = this.i;
+    if (at + n > this.b.length) throw new Error("corrupt postings directory: truncated");
+    this.i += n;
+    return at;
+  }
+
+  done(): boolean {
+    return this.i === this.b.length;
+  }
+}
+
+// ------------------------------------------------------------------ posting lists
 
 /** LEB128 varints of the gaps of a sorted docid list (the first gap is from 0). */
 export function encodeDeltaVarint(ids: ArrayLike<number>): Uint8Array {
